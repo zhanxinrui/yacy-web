@@ -1,0 +1,185 @@
+// src/db/wordIndex.js
+// Reverse word index. Mirrors net.yacy.kelondro.rwi.RWIHashOrder but using SQLite FTS5.
+// Provides URL → words and word → URLs lookup.
+
+import crypto from 'crypto';
+import { getDB } from './database.js';
+
+export function hashWord(word) {
+    return crypto.createHash('sha256').update(word).digest('base64').slice(0, 22);
+}
+
+export function getOrCreateWordId(word) {
+    const db = getDB();
+    const wordHash = hashWord(word);
+    const row = db.prepare('SELECT id FROM words WHERE word_hash = ?').get(wordHash);
+    if (row) return row.id;
+    db.prepare('INSERT OR IGNORE INTO words(word_hash, word, freq) VALUES (?, ?, 0)').run(wordHash, word);
+    const newRow = db.prepare('SELECT id FROM words WHERE word_hash = ?').get(wordHash);
+    return newRow ? newRow.id : null;
+}
+
+/**
+ * Add a word→url mapping. Replaces existing one for the same (url,word) pair.
+ */
+export function addRWI(urlHash, word, positions = null, tf = 1.0) {
+    const db = getDB();
+    const wordHash = hashWord(word);
+    db.prepare(`
+        INSERT INTO rwi(url_hash, word_hash, positions, tf) VALUES (?, ?, ?, ?)
+        ON CONFLICT(url_hash, word_hash) DO UPDATE SET positions = excluded.positions, tf = excluded.tf
+    `).run(urlHash, wordHash, JSON.stringify(positions), tf);
+    db.prepare(`
+        INSERT INTO rwi_fts(word, url_hash, positions) VALUES (?, ?, ?)
+    `).run(word, urlHash, JSON.stringify(positions));
+    db.prepare('UPDATE words SET freq = freq + 1 WHERE word_hash = ?').run(wordHash);
+}
+
+export function removeRWI(urlHash) {
+    const db = getDB();
+    const rows = db.prepare('SELECT word_hash FROM rwi WHERE url_hash = ?').all(urlHash);
+    db.prepare('DELETE FROM rwi WHERE url_hash = ?').run(urlHash);
+    db.prepare('DELETE FROM rwi_fts WHERE url_hash = ?').run(urlHash);
+    for (const r of rows) {
+        db.prepare('UPDATE words SET freq = MAX(0, freq - 1) WHERE word_hash = ?').run(r.word_hash);
+    }
+}
+
+/**
+ * Lookup URL hashes for a query string (single-word or phrase).
+ * rwi_fts has one word per row, so multi-term queries must be done in JS,
+ * not via FTS5 MATCH (FTS5's `MATCH "a" "b"` requires both terms in the same
+ * document, which never holds in this inverted index).
+ *
+ * Returns [{ url_hash, score, match_count }]
+ */
+export function lookupWord(query) {
+    const db = getDB();
+    const trimmed = (query || '').trim();
+    if (!trimmed) return [];
+
+    // Tokenise: extract quoted phrases, then bare words; strip Solr operators.
+    const tokens = [];
+    const phraseRe = /"([^"]+)"/g;
+    let m;
+    while ((m = phraseRe.exec(trimmed)) !== null) {
+        const phrase = m[1].trim().toLowerCase();
+        if (phrase) tokens.push({ kind: 'phrase', value: phrase });
+    }
+    const remaining = trimmed.replace(phraseRe, ' ')
+        .replace(/[+\-]/g, ' ')
+        .replace(/\b(AND|OR|NOT)\b/g, ' ')
+        .trim();
+    for (const t of remaining.split(/\s+/).filter(Boolean)) {
+        const w = t.toLowerCase();
+        if (w.length >= 1) tokens.push({ kind: 'word', value: w });
+    }
+    if (tokens.length === 0) return [];
+
+    return _lookupWordTokens(db, tokens);
+}
+
+function _lookupWordTokens(db, tokens) {
+    // For each token, collect url_hashes via FTS5 MATCH (single word) and
+    // a SQL LIKE fallback. Intersect across tokens (AND semantics).
+    const sets = tokens.map(t => _tokenSet(db, t));
+    if (sets.some(s => s.size === 0)) return [];
+    // Intersect
+    let smallest = sets[0];
+    for (let i = 1; i < sets.length; i++) {
+        if (sets[i].size < smallest.size) smallest = sets[i];
+    }
+    const results = [];
+    for (const [h, s] of smallest) {
+        let ok = true;
+        let minScore = s;
+        for (let i = 0; i < sets.length; i++) {
+            if (i === sets.indexOf(smallest)) continue;
+            const other = sets[i].get(h);
+            if (other === undefined) { ok = false; break; }
+            if (other < minScore) minScore = other;
+        }
+        if (ok) results.push({ url_hash: h, score: minScore, match_count: tokens.length });
+    }
+    results.sort((a, b) => a.score - b.score); // bm25 lower = better
+    return results;
+}
+
+function _tokenSet(db, token) {
+    const map = new Map();
+    if (token.kind === 'word') {
+        // FTS5 MATCH on a single term returns rows whose 'word' column contains that term.
+        try {
+            const rows = db.prepare(
+                'SELECT url_hash, bm25(rwi_fts) AS score FROM rwi_fts WHERE rwi_fts MATCH ? ORDER BY score'
+            ).all(JSON.stringify(token.value));
+            for (const r of rows) map.set(r.url_hash, r.score);
+        } catch (_) { /* fall through to LIKE */ }
+        if (map.size === 0) {
+            // SQL fallback: case-insensitive equality/LIKE on the raw word column
+            const eq = db.prepare(
+                'SELECT url_hash, -1.0 AS score FROM rwi_fts WHERE word = ? OR word LIKE ? OR word LIKE ?'
+            ).all(token.value, token.value, token.value + '%');
+            for (const r of eq) map.set(r.url_hash, r.score);
+        }
+    } else {
+        // Phrase: try FTS5 phrase match first
+        try {
+            const rows = db.prepare(
+                'SELECT url_hash, bm25(rwi_fts) AS score FROM rwi_fts WHERE rwi_fts MATCH ? ORDER BY score'
+            ).all(JSON.stringify(token.value));
+            for (const r of rows) map.set(r.url_hash, r.score);
+        } catch (_) { /* fall through */ }
+        if (map.size === 0) {
+            // Fallback: any constituent word
+            for (const w of token.value.split(/\s+/).filter(Boolean)) {
+                try {
+                    const rows = db.prepare(
+                        'SELECT url_hash, bm25(rwi_fts) AS score FROM rwi_fts WHERE rwi_fts MATCH ?'
+                    ).all(JSON.stringify(w));
+                    for (const r of rows) if (!map.has(r.url_hash)) map.set(r.url_hash, r.score);
+                } catch (_) { /* ignore */ }
+                if (map.size === 0) {
+                    const eq = db.prepare(
+                        'SELECT url_hash, -1.0 AS score FROM rwi_fts WHERE word = ? OR word LIKE ?'
+                    ).all(w, w + '%');
+                    for (const r of eq) if (!map.has(r.url_hash)) map.set(r.url_hash, r.score);
+                }
+            }
+        }
+    }
+    return map;
+}
+
+/**
+ * Lookup all word hashes for a given URL hash.
+ */
+export function wordsForUrl(urlHash) {
+    const db = getDB();
+    return db.prepare(`
+        SELECT w.word, rwi.positions, rwi.tf
+        FROM rwi
+        JOIN words w ON w.word_hash = rwi.word_hash
+        WHERE rwi.url_hash = ?
+    `).all(urlHash);
+}
+
+export function indexStats() {
+    const db = getDB();
+    const words = db.prepare('SELECT COUNT(*) AS c FROM words').get().c;
+    const rwi = db.prepare('SELECT COUNT(*) AS c FROM rwi').get().c;
+    const citations = db.prepare('SELECT COUNT(*) AS c FROM citations').get().c;
+    return { words, rwi, citations };
+}
+
+export function clearAllIndex() {
+    const db = getDB();
+    db.exec(`
+        DELETE FROM rwi;
+        DELETE FROM rwi_fts;
+        DELETE FROM words;
+        DELETE FROM citations;
+        DELETE FROM urls WHERE indexed = 1;
+        UPDATE urls SET indexed = 0;
+    `);
+}

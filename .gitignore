@@ -1,0 +1,193 @@
+# ============================================================
+# YaCy Web - Node.js 全功能等效重构
+# ============================================================
+
+# ============================================================
+# Node.js / npm
+# ============================================================
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+package-lock.json.bak
+.npm/
+.yarn/
+.pnpm-store/
+.pnp.*
+*.tgz
+.npmrc
+
+# ============================================================
+# 构建产物 / Build output
+# ============================================================
+dist/
+build/
+out/
+*.tsbuildinfo
+.next/
+.nuxt/
+.cache/
+.parcel-cache/
+.turbo/
+.vite/
+*.min.js
+*.min.css
+
+# 前端构建 (Vite + React)
+frontend/dist/
+frontend/.vite/
+
+# ============================================================
+# 后端运行时数据 / Runtime data
+# ============================================================
+backend/data/DATA/
+backend/data/LOGS/
+backend/data/SURFTABLE/
+backend/data/WORK/
+backend/data/HTCACHE/
+backend/data/REQUESTS/
+backend/data/CONTROL/
+backend/data/BACKUP/
+backend/data/import/
+backend/data/webapis/
+backend/data/blacklists/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# ============================================================
+# 日志 / Logs
+# ============================================================
+logs/
+*.log
+yarn-debug.log*
+npm-debug.log*
+backend/data/LOGS/*.log
+backend/data/LOGS/*.txt
+
+# ============================================================
+# 测试 / Test outputs
+# ============================================================
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+playwright/.cache/
+*.lcov
+.tmp/
+tmp/
+
+# 浏览器测试输出截图 (root 目录测试产物)
+*verification*.png
+*cachebust*.png
+*test-page*.png
+*test-result*.png
+*test-screenshot*.png
+*_screenshot.png
+*screenshot_*.png
+/verification-*.png
+/test-*.png
+
+# ============================================================
+# 环境变量 / Environment variables
+# ============================================================
+.env
+.env.local
+.env.*.local
+.env.development
+.env.production
+.env.test
+!.env.example
+
+# ============================================================
+# IDE / 编辑器配置 / Editor configs
+# ============================================================
+.vscode/
+!.vscode/settings.json.example
+.idea/
+*.swp
+*.swo
+*.swn
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+*~
+*.bak
+*.tmp
+
+# ============================================================
+# 系统文件 / OS files
+# ============================================================
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+.directory
+
+# ============================================================
+# 本地参考代码 / Reference code (not part of build)
+# ============================================================
+# yacy_original/ 是 Java 原版的参考实现，体积 71M+ 包含编译产物
+yacy_original/
+/yacy_original/
+**/yacy_original/
+
+# ============================================================
+# 缓存 / Cache
+# ============================================================
+.eslintcache
+.stylelintcache
+.rpt2_cache/
+.rts2_cache_cjs/
+.rts2_cache_es/
+.rts2_cache_umd/
+.node_repl_history
+
+# ============================================================
+# 其他 / Misc
+# ============================================================
+*.pid
+*.seed
+*.pid.lock
+.pnp.js
+.yarn-integrity
+.yarn/build-state.yml
+.yarn/unplugged
+.yarn/.gitignore
+
+# Python (如果用到)
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+
+# Java (yacy_original 内的)
+*.class
+*.jar
+*.war
+*.ear
+*.nar
+hs_err_pid*
+
+# 爬虫/索引临时文件
+backend/data/INDEX/*.tmp
+*.lck
+
+# ============================================================
+# 允许的例外 / Exceptions (force-include)
+# ============================================================
+# package-lock.json 应该被跟踪以确保依赖版本一致
+!package-lock.json
