@@ -8,6 +8,8 @@ import {
     ApiOutlined, SafetyOutlined, MessageOutlined, FileSearchOutlined
 } from '@ant-design/icons';
 import { useAuth } from './stores/auth.js';
+import { useTranslation } from './hooks/useTranslation.js';
+import LanguageSwitcher from './components/LanguageSwitcher.jsx';
 import HomePage from './pages/HomePage.jsx';
 import SearchPage from './pages/SearchPage.jsx';
 import StatusPage from './pages/StatusPage.jsx';
@@ -27,21 +29,25 @@ const { Header, Sider, Content } = Layout;
 
 function MainLayout({ children }) {
     const { account, logout } = useAuth();
+    const { t } = useTranslation();
     return (
         <Layout className="app-layout">
             <Header className="yacy-header" style={{ display: 'flex', alignItems: 'center', padding: '0 24px' }}>
                 <div className="yacy-logo">
-                    <span>YaCy Node</span>
-                    <span className="tagline">v2.0.0 · Decentralized Search</span>
+                    <span>{t('common.appName')}</span>
+                    <span className="tagline">{t('common.tagline')}</span>
                 </div>
                 <div style={{ flex: 1 }} />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginRight: 16 }}>
+                    <LanguageSwitcher type="text" />
+                </div>
                 {account ? (
                     <span style={{ color: 'white' }}>
                         {account.username} ({account.role}) ·{' '}
-                        <a onClick={logout} style={{ color: 'white', textDecoration: 'underline', cursor: 'pointer' }}>Logout</a>
+                        <a onClick={logout} style={{ color: 'white', textDecoration: 'underline', cursor: 'pointer' }}>{t('common.logout')}</a>
                     </span>
                 ) : (
-                    <a href="/login" style={{ color: 'white' }}>Login</a>
+                    <a href="/login" style={{ color: 'white' }}>{t('common.login')}</a>
                 )}
             </Header>
             <Layout>
@@ -51,19 +57,19 @@ function MainLayout({ children }) {
                         defaultSelectedKeys={['/']}
                         style={{ height: '100%', borderRight: 0 }}
                         items={[
-                            { key: '/', icon: <HomeOutlined />, label: <a href="/">Home</a> },
-                            { key: '/search', icon: <SearchOutlined />, label: <a href="/search">Search</a> },
-                            { key: '/status', icon: <DashboardOutlined />, label: <a href="/status">Status</a> },
-                            { key: '/crawl', icon: <GlobalOutlined />, label: <a href="/crawl">Crawler</a> },
-                            { key: '/index', icon: <FileSearchOutlined />, label: <a href="/index">Index Browser</a> },
-                            { key: '/network', icon: <ClusterOutlined />, label: <a href="/network">Network</a> },
-                            { key: '/bookmarks', icon: <BookOutlined />, label: <a href="/bookmarks">Bookmarks</a> },
-                            { key: '/messages', icon: <MessageOutlined />, label: <a href="/messages">Messages</a> },
-                            { key: '/ai', icon: <ApiOutlined />, label: <a href="/ai">AI / RAG</a> },
-                            { key: '/performance', icon: <BarChartOutlined />, label: <a href="/performance">Performance</a> },
-                            { key: '/blacklist', icon: <SafetyOutlined />, label: <a href="/blacklist">Blacklist</a> },
-                            { key: '/config', icon: <SettingOutlined />, label: <a href="/config">Configuration</a> },
-                            { key: '/api', icon: <ApiOutlined />, label: <a href="/api-explorer">API Explorer</a> }
+                            { key: '/', icon: <HomeOutlined />, label: <a href="/">{t('menu.home')}</a> },
+                            { key: '/search', icon: <SearchOutlined />, label: <a href="/search">{t('menu.search')}</a> },
+                            { key: '/status', icon: <DashboardOutlined />, label: <a href="/status">{t('menu.status')}</a> },
+                            { key: '/crawl', icon: <GlobalOutlined />, label: <a href="/crawl">{t('menu.crawl')}</a> },
+                            { key: '/index', icon: <FileSearchOutlined />, label: <a href="/index">{t('menu.index')}</a> },
+                            { key: '/network', icon: <ClusterOutlined />, label: <a href="/network">{t('menu.network')}</a> },
+                            { key: '/bookmarks', icon: <BookOutlined />, label: <a href="/bookmarks">{t('menu.bookmarks')}</a> },
+                            { key: '/messages', icon: <MessageOutlined />, label: <a href="/messages">{t('menu.messages')}</a> },
+                            { key: '/ai', icon: <ApiOutlined />, label: <a href="/ai">{t('menu.ai')}</a> },
+                            { key: '/performance', icon: <BarChartOutlined />, label: <a href="/performance">{t('menu.performance')}</a> },
+                            { key: '/blacklist', icon: <SafetyOutlined />, label: <a href="/blacklist">{t('menu.blacklist')}</a> },
+                            { key: '/config', icon: <SettingOutlined />, label: <a href="/config">{t('menu.config')}</a> },
+                            { key: '/api', icon: <ApiOutlined />, label: <a href="/api-explorer">{t('menu.api')}</a> }
                         ]}
                     />
                 </Sider>
@@ -78,6 +84,7 @@ function MainLayout({ children }) {
 export default function App() {
     const { account, fetchMe } = useAuth();
     const [ready, setReady] = React.useState(false);
+    const { t } = useTranslation();
 
     useEffect(() => {
         fetchMe().finally(() => setReady(true));
@@ -86,7 +93,7 @@ export default function App() {
     if (!ready) {
         return (
             <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh' }}>
-                <Spin size="large" tip="Loading YaCy Node..." />
+                <Spin size="large" tip={`${t('common.loading')} ${t('common.appName')}...`} />
             </div>
         );
     }

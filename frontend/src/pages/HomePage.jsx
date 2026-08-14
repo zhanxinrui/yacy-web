@@ -1,7 +1,7 @@
 // src/pages/HomePage.jsx
-// Home page - landing page with search hero
+// 首页 - 带搜索 hero、统计卡片和快速开始
 import React, { useEffect, useState } from 'react';
-import { Input, Button, Card, Row, Col, Typography, Tag, Space, Spin, Empty } from 'antd';
+import { Input, Button, Card, Row, Col, Typography, Tag, Space, Spin } from 'antd';
 import {
     SearchOutlined, GlobalOutlined, FileSearchOutlined,
     ThunderboltOutlined, ApiOutlined, ClusterOutlined,
@@ -9,6 +9,7 @@ import {
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import { statusApi, indexApi, crawlApi, peerApi } from '../services/api.js';
+import { useTranslation } from '../hooks/useTranslation.js';
 
 const { Title, Paragraph, Text } = Typography;
 
@@ -34,6 +35,7 @@ export default function HomePage() {
     const [indexStats, setIndexStats] = useState(null);
     const [crawlStats, setCrawlStats] = useState(null);
     const [peers, setPeers] = useState(null);
+    const { t } = useTranslation();
 
     useEffect(() => {
         const load = async () => {
@@ -70,21 +72,21 @@ export default function HomePage() {
             {/* Hero */}
             <div className="search-hero">
                 <Title level={1} style={{ color: 'white', margin: 0 }}>
-                    YaCy Node
+                    {t('home.heroTitle')}
                 </Title>
                 <div className="subtitle">
-                    Decentralized · Open Source · Privacy-First
+                    {t('home.heroSubtitle')}
                 </div>
                 <div className="search-input">
                     <Input.Search
                         size="large"
-                        placeholder="Search the decentralized web..."
+                        placeholder={t('home.searchPlaceholder')}
                         value={q}
                         onChange={(e) => setQ(e.target.value)}
                         onSearch={handleSearch}
                         enterButton={
                             <span>
-                                <SearchOutlined /> Search
+                                <SearchOutlined /> {t('home.searchButton')}
                             </span>
                         }
                         allowClear
@@ -92,10 +94,10 @@ export default function HomePage() {
                 </div>
                 <div style={{ marginTop: 24, opacity: 0.85 }}>
                     <Space size="large" wrap>
-                        <span><GlobalOutlined /> P2P Network</span>
-                        <span><FileSearchOutlined /> Full-text Search</span>
-                        <span><ThunderboltOutlined /> Web Crawler</span>
-                        <span><ApiOutlined /> Solr & MCP API</span>
+                        <span><GlobalOutlined /> {t('home.featureP2P')}</span>
+                        <span><FileSearchOutlined /> {t('home.featureFulltext')}</span>
+                        <span><ThunderboltOutlined /> {t('home.featureCrawler')}</span>
+                        <span><ApiOutlined /> {t('home.featureAPI')}</span>
                     </Space>
                 </div>
             </div>
@@ -105,28 +107,28 @@ export default function HomePage() {
                 <Row gutter={[16, 16]}>
                     <Col xs={24} sm={12} md={6}>
                         <StatCard
-                            label="Indexed URLs"
+                            label={t('home.statIndexedUrls')}
                             value={totalUrls.toLocaleString()}
                             icon={<FileSearchOutlined style={{ color: '#5090d0' }} />}
                         />
                     </Col>
                     <Col xs={24} sm={12} md={6}>
                         <StatCard
-                            label="Indexed Words"
+                            label={t('home.statIndexedWords')}
                             value={totalWords.toLocaleString()}
                             icon={<RiseOutlined style={{ color: '#52c41a' }} />}
                         />
                     </Col>
                     <Col xs={24} sm={12} md={6}>
                         <StatCard
-                            label="Active Crawls"
+                            label={t('home.statActiveCrawls')}
                             value={activeCrawls}
                             icon={<ThunderboltOutlined style={{ color: '#faad14' }} />}
                         />
                     </Col>
                     <Col xs={24} sm={12} md={6}>
                         <StatCard
-                            label="P2P Peers"
+                            label={t('home.statPeers')}
                             value={peerCount}
                             icon={<ClusterOutlined style={{ color: '#722ed1' }} />}
                         />
@@ -136,33 +138,33 @@ export default function HomePage() {
                 {/* Quick links */}
                 <div style={{ marginTop: 32 }}>
                     <Title level={3}>
-                        <ArrowRightOutlined /> Quick start
+                        <ArrowRightOutlined /> {t('home.quickStart')}
                     </Title>
                     <Row gutter={[16, 16]}>
                         <Col xs={24} md={8}>
                             <Card hoverable onClick={() => navigate('/crawl')}>
                                 <ThunderboltOutlined style={{ fontSize: 24, color: '#5090d0' }} />
-                                <Title level={4} style={{ marginTop: 8 }}>Start a crawl</Title>
+                                <Title level={4} style={{ marginTop: 8 }}>{t('home.quickStartCrawlTitle')}</Title>
                                 <Paragraph type="secondary">
-                                    Submit URLs or domains to be indexed by the web crawler.
+                                    {t('home.quickStartCrawlDesc')}
                                 </Paragraph>
                             </Card>
                         </Col>
                         <Col xs={24} md={8}>
                             <Card hoverable onClick={() => navigate('/search')}>
                                 <SearchOutlined style={{ fontSize: 24, color: '#52c41a' }} />
-                                <Title level={4} style={{ marginTop: 8 }}>Search the index</Title>
+                                <Title level={4} style={{ marginTop: 8 }}>{t('home.quickStartSearchTitle')}</Title>
                                 <Paragraph type="secondary">
-                                    Full-text search with ranking, snippets, and suggestions.
+                                    {t('home.quickStartSearchDesc')}
                                 </Paragraph>
                             </Card>
                         </Col>
                         <Col xs={24} md={8}>
                             <Card hoverable onClick={() => navigate('/api-explorer')}>
                                 <ApiOutlined style={{ fontSize: 24, color: '#722ed1' }} />
-                                <Title level={4} style={{ marginTop: 8 }}>API Explorer</Title>
+                                <Title level={4} style={{ marginTop: 8 }}>{t('home.quickStartApiTitle')}</Title>
                                 <Paragraph type="secondary">
-                                    Solr-compatible /solr/select, MCP tools, and REST endpoints.
+                                    {t('home.quickStartApiDesc')}
                                 </Paragraph>
                             </Card>
                         </Col>
@@ -172,21 +174,21 @@ export default function HomePage() {
                 {/* Server info */}
                 {status && (
                     <div style={{ marginTop: 32 }}>
-                        <Title level={3}>System</Title>
+                        <Title level={3}>{t('home.systemSection')}</Title>
                         <Card>
                             <Row gutter={[16, 16]}>
                                 <Col xs={24} sm={12} md={8}>
-                                    <Text type="secondary">Status: </Text>
-                                    <Tag color="green">{status.status || 'running'}</Tag>
+                                    <Text type="secondary">{t('home.systemStatus')}</Text>
+                                    <Tag color="green">{status.status || t('home.systemRunning')}</Tag>
                                 </Col>
                                 <Col xs={24} sm={12} md={8}>
-                                    <Text type="secondary">Uptime: </Text>
+                                    <Text type="secondary">{t('home.systemUptime')}</Text>
                                     <Text strong>
                                         {status.uptime ? Math.floor(status.uptime / 60) + ' min' : '-'}
                                     </Text>
                                 </Col>
                                 <Col xs={24} sm={12} md={8}>
-                                    <Text type="secondary">Version: </Text>
+                                    <Text type="secondary">{t('home.systemVersion')}</Text>
                                     <Text strong>2.0.0 (node)</Text>
                                 </Col>
                             </Row>

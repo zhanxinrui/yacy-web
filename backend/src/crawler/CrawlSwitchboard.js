@@ -77,12 +77,15 @@ export class CrawlManager extends EventEmitter {
         const maxPerHost = crawl.max_pages_per_host || 100;
         const maxDepth = crawl.depth || 3;
         const hostCounts = new Map();
+        // linkCtx is shared with the worker and _indexDocument so that any of them
+        // can call _acceptLink with the same must-match / must-not-match / filter rules.
+        const linkCtx = { mustMatch, mustNotMatch, filter };
 
         // Mark all pending tasks from queue
         const workers = [];
         for (let i = 0; i < concurrency; i++) {
             workers.push(this._worker(crawl, {
-                mustMatch, mustNotMatch, filter, maxPerHost, maxDepth, hostCounts
+                mustMatch, mustNotMatch, filter, maxPerHost, maxDepth, hostCounts, linkCtx
             }));
         }
         await Promise.all(workers);
@@ -151,7 +154,7 @@ export class CrawlManager extends EventEmitter {
             // Parse & index
             try {
                 const doc = parseDocument(Buffer.from(result.body), result.contentType, result.url);
-                await this._indexDocument(crawl, task, doc, result);
+                await this._indexDocument(crawl, task, doc, result, ctx.linkCtx);
                 db.prepare(`UPDATE crawls SET pages_crawled = pages_crawled + 1, bytes_received = bytes_received + ? WHERE id = ?`)
                     .run(doc.contentLength || 0, crawl.id);
                 this.stats.pagesCrawled++;
@@ -173,7 +176,7 @@ export class CrawlManager extends EventEmitter {
         return status;
     }
 
-    async _indexDocument(crawl, task, doc, fetchResult) {
+    async _indexDocument(crawl, task, doc, fetchResult, linkCtx = null) {
         const db = getDB();
         const urlHash = hashUrl(doc.url);
         // Update URL row with metadata
@@ -250,7 +253,6 @@ export class CrawlManager extends EventEmitter {
         // Add links back into queue if depth allows
         const nextDepth = (task.depth || 0) + 1;
         if (nextDepth <= crawl.depth && doc.links && doc.links.length > 0) {
-            const linkCtx = { mustMatch: mustMatch, mustNotMatch: mustNotMatch, filter: filter };
             for (const link of doc.links) {
                 if (!this._acceptLink(crawl, link, linkCtx)) continue;
                 const linkHash = hashUrl(link);

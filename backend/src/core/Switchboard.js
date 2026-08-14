@@ -52,25 +52,38 @@ export class Switchboard extends EventEmitter {
 
     /**
      * Auto-seed: a starter crawl so the index isn't empty.
+     * Uses a configurable list of fallback seed URLs that have been verified
+     * to be reachable (the original Wikipedia target is often blocked in
+     * restricted networks).
      */
     async _seedStartup() {
         const db = getDB();
         const urlCount = db.prepare('SELECT COUNT(*) AS c FROM urls').get().c;
         if (urlCount > 0) return;
-        // Seed with a small starter crawl to populate the index for demo purposes
-        try {
-            this.crawlManager.createCrawl({
-                name: 'startup-demo-crawl',
-                baseUrl: 'https://en.wikipedia.org/wiki/Search_engine',
-                depth: 1,
-                maxPages: 5,
-                maxPagesPerHost: 5,
-                initiator: 'system'
-            });
-            ConcurrentLog.info('SWITCHBOARD', 'Created startup demo crawl');
-        } catch (e) {
-            ConcurrentLog.warn('SWITCHBOARD', `Could not create startup crawl: ${e.message}`);
+        // Try seeds in order until one succeeds (i.e. the HTTP request returns 200).
+        const seeds = [
+            'http://info.cern.ch/',
+            'https://www.iana.org/',
+            'http://example.com/',
+            'http://sixcooler.de/'
+        ];
+        for (const baseUrl of seeds) {
+            try {
+                const probe = await fetch(baseUrl, { method: 'HEAD', redirect: 'follow' }).catch(() => null);
+                if (!probe || !probe.ok) continue;
+                this.crawlManager.createCrawl({
+                    name: 'startup-demo-crawl',
+                    baseUrl,
+                    depth: 1,
+                    maxPages: 20,
+                    maxPagesPerHost: 20,
+                    initiator: 'system'
+                });
+                ConcurrentLog.info('SWITCHBOARD', `Created startup demo crawl: ${baseUrl}`);
+                return;
+            } catch (_) { /* try next */ }
         }
+        ConcurrentLog.warn('SWITCHBOARD', 'No reachable seed URL for startup demo crawl');
     }
 
     /**
