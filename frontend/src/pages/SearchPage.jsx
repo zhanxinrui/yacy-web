@@ -19,12 +19,19 @@ const RANKINGS = [
 
 function highlight(text, query) {
     if (!text || !query) return text;
-    const terms = query.split(/\s+/).filter((t) => t.length > 1);
+    const terms = query
+        .split(/\s+/)
+        .filter((t) => t.length > 1)
+        .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     if (!terms.length) return text;
-    const pattern = new RegExp(`(${terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'gi');
+    // text.split with a single capture-group regex returns alternating
+    // [non-match, match, non-match, match, ...]. Use index parity instead of
+    // re-testing the regex, which has a stateful `lastIndex` that breaks
+    // when called twice in a row.
+    const pattern = new RegExp(`(${terms.join('|')})`, 'gi');
     const parts = text.split(pattern);
     return parts.map((p, i) =>
-        pattern.test(p) ? <mark key={i}>{p}</mark> : <span key={i}>{p}</span>
+        i % 2 === 1 ? <mark key={i}>{p}</mark> : <span key={i}>{p}</span>
     );
 }
 
@@ -194,7 +201,7 @@ export default function SearchPage() {
                     </div>
 
                     {results.results.map((r, i) => (
-                        <Card key={r.hash || i} className="search-result-card" bordered={false}>
+                        <Card key={r.urlHash || r.hash || i} className="search-result-card" bordered={false}>
                             <div className="result-title">
                                 <a href={r.url} target="_blank" rel="noreferrer">
                                     {r.title || r.url}

@@ -147,8 +147,14 @@ export function parseHost(url) {
 }
 
 /**
- * Extract a snippet from text by highlighting matching terms.
- * Matches HTML-escapes the snippet output and wraps each query term with <b>…</b>.
+ * Extract a snippet from text around the first matching query term.
+ *
+ * The output is HTML-escaped so that it is safe to embed verbatim into any
+ * frontend. Historically this function wrapped matches with `<b>…</b>` so
+ * that callers could paste the result straight into innerHTML. We now
+ * return plain escaped text and let the frontend render the highlight
+ * itself (React / Vue / vanilla). When callers need the legacy `<b>` form
+ * they can call `legacyHtmlSnippet` instead.
  */
 export function makeSnippet(text, query, maxLen = 240) {
     if (!text) return '';
@@ -167,14 +173,29 @@ export function makeSnippet(text, query, maxLen = 240) {
     const start = Math.max(0, idx - 80);
     const end = Math.min(text.length, idx + maxLen - 80);
     let snippet = text.slice(start, end);
-    // Wrap occurrences of each term with <b>…</b>
-    for (const t of terms) {
-        const re = new RegExp(`(${escapeRegex(t)})`, 'gi');
-        snippet = snippet.replace(re, '<b>$1</b>');
-    }
+    snippet = escapeHtml(snippet);
     if (start > 0) snippet = '… ' + snippet;
     if (end < text.length) snippet += ' …';
     return snippet;
+}
+
+/**
+ * Legacy variant: returns an HTML-escaped snippet with `<b>…</b>` markers
+ * around each matching term. Use only when the caller renders via
+ * `dangerouslySetInnerHTML` (or `innerHTML`) and the resulting snippet is
+ * fully under your control.
+ */
+export function legacyHtmlSnippet(text, query, maxLen = 240) {
+    if (!text) return '';
+    const plain = makeSnippet(text, query, maxLen);
+    if (!query) return plain;
+    const terms = query.split(/\s+/).filter(t => t.length >= 2);
+    let out = plain;
+    for (const t of terms) {
+        const re = new RegExp(`(${escapeRegex(t)})`, 'gi');
+        out = out.replace(re, '<b>$1</b>');
+    }
+    return out;
 }
 
 function escapeHtml(s) {
