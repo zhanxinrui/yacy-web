@@ -10,26 +10,32 @@ import {
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { blacklistApi } from '../services/api.js';
+import { useTranslation } from '../hooks/useTranslation.js';
 
 const { Title, Text } = Typography;
 const { TabPane } = Tabs;
 
-const CATEGORIES = [
-    { value: 'url', label: 'URL pattern', color: 'red' },
-    { value: 'domain', label: 'Domain', color: 'orange' },
-    { value: 'host', label: 'Host', color: 'volcano' },
-    { value: 'ip', label: 'IP address', color: 'magenta' },
-    { value: 'keyword', label: 'Keyword', color: 'purple' },
-    { value: 'regex', label: 'Regex', color: 'blue' },
-    { value: 'mime', label: 'MIME type', color: 'cyan' }
-];
+function CATEGORIES(t) {
+    return [
+        { value: 'url', label: t('blacklistPage.urlPattern'), color: 'red' },
+        { value: 'domain', label: t('blacklistPage.domain'), color: 'orange' },
+        { value: 'host', label: t('blacklistPage.host'), color: 'volcano' },
+        { value: 'ip', label: t('blacklistPage.ipAddress'), color: 'magenta' },
+        { value: 'keyword', label: t('blacklistPage.keyword'), color: 'purple' },
+        { value: 'regex', label: t('blacklistPage.regex'), color: 'blue' },
+        { value: 'mime', label: t('blacklistPage.mimeType'), color: 'cyan' }
+    ];
+}
 
 export default function BlacklistPage() {
+    const { t } = useTranslation();
     const [form] = Form.useForm();
     const [entries, setEntries] = useState([]);
     const [stats, setStats] = useState(null);
     const [loading, setLoading] = useState(false);
     const [filter, setFilter] = useState('all');
+
+    const categories = CATEGORIES(t);
 
     const load = async () => {
         setLoading(true);
@@ -38,7 +44,7 @@ export default function BlacklistPage() {
             setEntries(res.data.entries || []);
             setStats(res.data.stats || {});
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('blacklistPage.failed') + ': ' + e.message);
         }
         setLoading(false);
     };
@@ -54,21 +60,21 @@ export default function BlacklistPage() {
                 urlPattern: values.urlPattern,
                 reason: values.reason
             });
-            message.success('Entry added');
+            message.success(t('blacklistPage.addSuccess'));
             form.resetFields();
             load();
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('blacklistPage.failed') + ': ' + e.message);
         }
     };
 
     const onRemove = async (entry) => {
         try {
             await blacklistApi.remove({ category: entry.category, urlPattern: entry.urlPattern });
-            message.success('Entry removed');
+            message.success(t('blacklistPage.deleteSuccess'));
             load();
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('blacklistPage.deleteFailed') + ': ' + e.message);
         }
     };
 
@@ -78,46 +84,46 @@ export default function BlacklistPage() {
 
     const columns = [
         {
-            title: 'Category',
+            title: t('blacklistPage.categoryLabel'),
             dataIndex: 'category',
             key: 'category',
             width: 120,
             render: (c) => {
-                const cat = CATEGORIES.find((x) => x.value === c) || { color: 'default', label: c };
+                const cat = categories.find((x) => x.value === c) || { color: 'default', label: c };
                 return <Tag color={cat.color}>{cat.label}</Tag>;
             }
         },
         {
-            title: 'Pattern',
+            title: t('blacklistPage.patternLabel'),
             dataIndex: 'urlPattern',
             key: 'urlPattern',
             render: (p) => <Text code>{p}</Text>
         },
         {
-            title: 'Reason',
+            title: t('blacklistPage.reason'),
             dataIndex: 'reason',
             key: 'reason',
             ellipsis: true
         },
         {
-            title: 'Added by',
+            title: t('blacklistPage.addedBy'),
             dataIndex: 'addedBy',
             key: 'addedBy',
             width: 120
         },
         {
-            title: 'Created',
+            title: t('blacklistPage.created'),
             dataIndex: 'createdAt',
             key: 'createdAt',
             width: 140,
-            render: (t) => t ? dayjs(t).format('YYYY-MM-DD HH:mm') : '-'
+            render: (createdAt) => createdAt ? dayjs(createdAt).format('YYYY-MM-DD HH:mm') : '-'
         },
         {
-            title: 'Actions',
+            title: t('blacklistPage.actionsLabel'),
             key: 'actions',
             width: 80,
             render: (_, r) => (
-                <Popconfirm title="Remove this entry?" onConfirm={() => onRemove(r)}>
+                <Popconfirm title={t('blacklistPage.removeConfirm')} onConfirm={() => onRemove(r)}>
                     <Button danger size="small" icon={<DeleteOutlined />} />
                 </Popconfirm>
             )
@@ -128,17 +134,17 @@ export default function BlacklistPage() {
         <div>
             <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16 }}>
                 <Title level={2} style={{ margin: 0 }}>
-                    <SafetyOutlined /> Blacklist
+                    <SafetyOutlined /> {t('blacklistPage.title')}
                 </Title>
                 <div style={{ flex: 1 }} />
                 <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
-                    Refresh
+                    {t('common.refresh')}
                 </Button>
             </div>
 
             {stats && (
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: 12, marginBottom: 16 }}>
-                    {CATEGORIES.map((cat) => (
+                    {categories.map((cat) => (
                         <Card key={cat.value} size="small">
                             <Text type="secondary" style={{ fontSize: 12 }}>{cat.label}</Text>
                             <div style={{ fontSize: 22, fontWeight: 600, color: cat.color === 'default' ? '#333' : undefined }}>
@@ -150,20 +156,20 @@ export default function BlacklistPage() {
             )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 16 }}>
-                <Card title={<><BlockOutlined /> Add entry</>}>
+                <Card title={<><BlockOutlined /> {t('blacklistPage.addEntry')}</>}>
                     <Form form={form} layout="vertical" onFinish={onAdd} initialValues={{ category: 'url' }}>
-                        <Form.Item name="category" label="Category">
-                            <Select options={CATEGORIES} />
+                        <Form.Item name="category" label={t('blacklistPage.categoryLabel')}>
+                            <Select options={categories} />
                         </Form.Item>
-                        <Form.Item name="urlPattern" label="Pattern" rules={[{ required: true }]}>
-                            <Input placeholder="e.g. *.example.com or /ads/" />
+                        <Form.Item name="urlPattern" label={t('blacklistPage.patternLabel')} rules={[{ required: true }]}>
+                            <Input placeholder={t('blacklistPage.patternPlaceholder')} />
                         </Form.Item>
-                        <Form.Item name="reason" label="Reason">
-                            <Input placeholder="Why is this blocked?" />
+                        <Form.Item name="reason" label={t('blacklistPage.reason')}>
+                            <Input placeholder={t('blacklistPage.reasonPlaceholder')} />
                         </Form.Item>
                         <Form.Item>
                             <Button type="primary" htmlType="submit" icon={<PlusOutlined />} block>
-                                Add to blacklist
+                                {t('blacklistPage.addToBlacklist')}
                             </Button>
                         </Form.Item>
                     </Form>
@@ -173,15 +179,15 @@ export default function BlacklistPage() {
                     title={
                         <Space>
                             <StopOutlined />
-                            <span>Blacklisted ({entries.length})</span>
+                            <span>{t('blacklistPage.blacklisted')} ({entries.length})</span>
                             <Select
                                 size="small"
                                 value={filter}
                                 onChange={setFilter}
                                 style={{ width: 140 }}
                                 options={[
-                                    { value: 'all', label: 'All categories' },
-                                    ...CATEGORIES
+                                    { value: 'all', label: t('blacklistPage.allCategories') },
+                                    ...categories
                                 ]}
                             />
                         </Space>
@@ -194,7 +200,7 @@ export default function BlacklistPage() {
                         loading={loading}
                         size="small"
                         pagination={{ pageSize: 10 }}
-                        locale={{ emptyText: <Empty description="No blacklist entries" /> }}
+                        locale={{ emptyText: <Empty description={t('blacklistPage.noEntries')} /> }}
                     />
                 </Card>
             </div>

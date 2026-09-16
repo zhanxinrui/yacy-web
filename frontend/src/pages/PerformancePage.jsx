@@ -12,11 +12,13 @@ import ReactECharts from 'echarts-for-react';
 import dayjs from 'dayjs';
 import { statusApi, indexApi, crawlApi, peerApi } from '../services/api.js';
 import { logsApi } from '../services/api.js';
+import { useTranslation } from '../hooks/useTranslation.js';
 
 const { Title, Text } = Typography;
 const { TabPane } = Tabs;
 
 export default function PerformancePage() {
+    const { t } = useTranslation();
     const [status, setStatus] = useState(null);
     const [index, setIndex] = useState(null);
     const [crawls, setCrawls] = useState(null);
@@ -51,26 +53,37 @@ export default function PerformancePage() {
 
     // ECharts options
     const memoryOption = {
-        title: { text: 'Memory usage', textStyle: { fontSize: 14 } },
+        title: { text: t('performancePage.chartMemory'), textStyle: { fontSize: 14 } },
         tooltip: { trigger: 'axis' },
         grid: { top: 40, left: 60, right: 30, bottom: 30 },
         xAxis: {
             type: 'category',
             data: Array.from({ length: 20 }, (_, i) => `${i * 5}s`)
         },
-        yAxis: { type: 'value', name: 'MB' },
+        yAxis: { type: 'value', name: t('performancePage.unitMB') },
         series: [{
-            name: 'Heap',
+            name: t('performancePage.heapMemory'),
             type: 'line',
             smooth: true,
-            data: Array.from({ length: 20 }, () => Math.round(process.memoryUsage ? process.memoryUsage().heapUsed / 1024 / 1024 : 50 + Math.random() * 30)),
+            data: Array.from({ length: 20 }, () => {
+                try {
+                    if (typeof process !== 'undefined' && process.memoryUsage) {
+                        return Math.round(process.memoryUsage().heapUsed / 1024 / 1024);
+                    }
+                } catch (_) { /* fall through to mock */ }
+                // 浏览器环境无 process 时使用性能 API 或回退到模拟数据
+                if (typeof performance !== 'undefined' && performance.memory && performance.memory.usedJSHeapSize) {
+                    return Math.round(performance.memory.usedJSHeapSize / 1024 / 1024);
+                }
+                return Math.round(50 + Math.random() * 30);
+            }),
             areaStyle: { color: 'rgba(80, 144, 208, 0.2)' },
             itemStyle: { color: '#5090d0' }
         }]
     };
 
     const cpuOption = {
-        title: { text: 'CPU load (last 5 min)', textStyle: { fontSize: 14 } },
+        title: { text: t('performancePage.chartCpu'), textStyle: { fontSize: 14 } },
         tooltip: { trigger: 'axis' },
         grid: { top: 40, left: 50, right: 30, bottom: 30 },
         xAxis: {
@@ -87,7 +100,7 @@ export default function PerformancePage() {
     };
 
     const indexGrowthOption = {
-        title: { text: 'Index size over time', textStyle: { fontSize: 14 } },
+        title: { text: t('performancePage.chartIndex'), textStyle: { fontSize: 14 } },
         tooltip: { trigger: 'axis' },
         grid: { top: 40, left: 60, right: 30, bottom: 30 },
         xAxis: { type: 'category', data: crawls?.history?.map((h) => h.date) || [] },
@@ -103,7 +116,7 @@ export default function PerformancePage() {
     };
 
     const peerOption = {
-        title: { text: 'Peer activity', textStyle: { fontSize: 14 } },
+        title: { text: t('performancePage.chartPeer'), textStyle: { fontSize: 14 } },
         tooltip: { trigger: 'item' },
         legend: { bottom: 0 },
         series: [{
@@ -111,9 +124,9 @@ export default function PerformancePage() {
             radius: ['40%', '70%'],
             data: peers?.peers
                 ? [
-                    { name: 'Active', value: peers.peers.filter((p) => p.status === 'active').length, itemStyle: { color: '#52c41a' } },
-                    { name: 'Idle', value: peers.peers.filter((p) => p.status === 'idle').length, itemStyle: { color: '#faad14' } },
-                    { name: 'Offline', value: peers.peers.filter((p) => p.status === 'offline').length, itemStyle: { color: '#f5222d' } }
+                    { name: t('performancePage.peerActive'), value: peers.peers.filter((p) => p.status === 'active').length, itemStyle: { color: '#52c41a' } },
+                    { name: t('performancePage.peerIdle'), value: peers.peers.filter((p) => p.status === 'idle').length, itemStyle: { color: '#faad14' } },
+                    { name: t('performancePage.peerOffline'), value: peers.peers.filter((p) => p.status === 'offline').length, itemStyle: { color: '#f5222d' } }
                   ]
                 : []
         }]
@@ -123,19 +136,19 @@ export default function PerformancePage() {
         <div>
             <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16 }}>
                 <Title level={2} style={{ margin: 0 }}>
-                    <BarChartOutlined /> Performance
+                    <BarChartOutlined /> {t('performancePage.title')}
                 </Title>
                 <div style={{ flex: 1 }} />
-                <Text type="secondary">Auto-refresh every 5 seconds</Text>
+                <Text type="secondary">{t('performancePage.autoRefresh5s')}</Text>
             </div>
 
             <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
                 <Col xs={12} md={6}>
                     <Card>
                         <Statistic
-                            title="Uptime"
+                            title={t('performancePage.uptime')}
                             value={status?.uptime ? Math.floor(status.uptime / 60) : 0}
-                            suffix="min"
+                            suffix={t('performancePage.unitMin')}
                             prefix={<ClockCircleOutlined />}
                         />
                     </Card>
@@ -143,7 +156,7 @@ export default function PerformancePage() {
                 <Col xs={12} md={6}>
                     <Card>
                         <Statistic
-                            title="URLs indexed"
+                            title={t('performancePage.urlsIndexed')}
                             value={index?.urls?.total || 0}
                             prefix={<DatabaseOutlined />}
                         />
@@ -152,7 +165,7 @@ export default function PerformancePage() {
                 <Col xs={12} md={6}>
                     <Card>
                         <Statistic
-                            title="Active crawls"
+                            title={t('performancePage.activeCrawls')}
                             value={crawls?.byStatus?.running || 0}
                             prefix={<ThunderboltOutlined />}
                             valueStyle={{ color: '#faad14' }}
@@ -162,7 +175,7 @@ export default function PerformancePage() {
                 <Col xs={12} md={6}>
                     <Card>
                         <Statistic
-                            title="Active peers"
+                            title={t('performancePage.activePeers')}
                             value={peers?.peers?.filter((p) => p.status === 'active').length || 0}
                             prefix={<ClusterOutlined />}
                             valueStyle={{ color: '#3f8600' }}
@@ -172,37 +185,37 @@ export default function PerformancePage() {
             </Row>
 
             <Tabs>
-                <TabPane tab="System" key="system">
+                <TabPane tab={t('performancePage.tabSystem')} key="system">
                     <Row gutter={[16, 16]}>
                         <Col xs={24} md={12}>
-                            <Card title="Memory">
+                            <Card title={t('performancePage.cardMemory')}>
                                 <ReactECharts option={memoryOption} style={{ height: 280 }} />
                             </Card>
                         </Col>
                         <Col xs={24} md={12}>
-                            <Card title="CPU">
+                            <Card title={t('performancePage.cardCpu')}>
                                 <ReactECharts option={cpuOption} style={{ height: 280 }} />
                             </Card>
                         </Col>
                     </Row>
 
-                    <Card title="System resources" style={{ marginTop: 16 }}>
+                <Card title={t('performancePage.cardSystemResources')} style={{ marginTop: 16 }}>
                         <Row gutter={[16, 16]}>
                             <Col xs={24} md={8}>
-                                <Text>Heap memory: {Math.round((status?.memory?.heapUsed || 0) / 1024 / 1024)} MB / {Math.round((status?.memory?.heapTotal || 0) / 1024 / 1024)} MB</Text>
+                                <Text>{t('performancePage.heapMemory')}: {Math.round((status?.memory?.heapUsed || 0) / 1024 / 1024)} {t('performancePage.unitMB')} / {Math.round((status?.memory?.heapTotal || 0) / 1024 / 1024)} {t('performancePage.unitMB')}</Text>
                                 <Progress
                                     percent={Math.min(100, Math.round(((status?.memory?.heapUsed || 0) / (status?.memory?.heapTotal || 1)) * 100))}
                                     strokeColor="#5090d0"
                                 />
                             </Col>
                             <Col xs={24} md={8}>
-                                <Text>RSS memory</Text>
+                                <Text>{t('performancePage.rssMemory')}</Text>
                                 <div style={{ fontSize: 20, fontWeight: 600 }}>
-                                    {Math.round((status?.memory?.rss || 0) / 1024 / 1024)} MB
+                                    {Math.round((status?.memory?.rss || 0) / 1024 / 1024)} {t('performancePage.unitMB')}
                                 </div>
                             </Col>
                             <Col xs={24} md={8}>
-                                <Text>Event loop lag</Text>
+                                <Text>{t('performancePage.eventLoopLag')}</Text>
                                 <div style={{ fontSize: 20, fontWeight: 600 }}>
                                     {status?.eventLoopLag != null ? `${status.eventLoopLag} ms` : 'N/A'}
                                 </div>
@@ -211,31 +224,31 @@ export default function PerformancePage() {
                     </Card>
                 </TabPane>
 
-                <TabPane tab="Index" key="index">
-                    <Card title="Index growth">
+                <TabPane tab={t('performancePage.tabIndex')} key="index">
+                    <Card title={t('performancePage.cardIndexGrowth')}>
                         <ReactECharts option={indexGrowthOption} style={{ height: 300 }} />
                     </Card>
                 </TabPane>
 
-                <TabPane tab="Network" key="network">
+                <TabPane tab={t('performancePage.tabNetwork')} key="network">
                     <Row gutter={[16, 16]}>
                         <Col xs={24} md={12}>
-                            <Card title="Peer status">
+                            <Card title={t('performancePage.cardPeerStatus')}>
                                 <ReactECharts option={peerOption} style={{ height: 300 }} />
                             </Card>
                         </Col>
                         <Col xs={24} md={12}>
-                            <Card title="Network statistics">
+                            <Card title={t('performancePage.cardNetworkStats')}>
                                 <Row gutter={[16, 16]}>
                                     <Col span={12}>
                                         <Statistic
-                                            title="Total peers"
+                                            title={t('performancePage.totalPeers')}
                                             value={peers?.peers?.length || 0}
                                         />
                                     </Col>
                                     <Col span={12}>
                                         <Statistic
-                                            title="Avg RWI"
+                                            title={t('performancePage.avgRwi')}
                                             value={
                                                 peers?.peers?.length
                                                     ? Math.round(
@@ -252,10 +265,10 @@ export default function PerformancePage() {
                     </Row>
                 </TabPane>
 
-                <TabPane tab="Events" key="events">
-                    <Card title="Event log (latest 50)">
+                <TabPane tab={t('performancePage.tabEvents')} key="events">
+                    <Card title={t('performancePage.cardEventLog')}>
                         {logs.length === 0 ? (
-                            <Empty description="No events" />
+                            <Empty description={t('performancePage.noEvents')} />
                         ) : (
                             <div style={{ maxHeight: 500, overflow: 'auto' }}>
                                 {logs.map((log, i) => (

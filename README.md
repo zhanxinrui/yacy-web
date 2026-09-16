@@ -244,6 +244,47 @@ npm run start:prod
 
 The backend listens on **8091** by default (changed from the Java original's 8090 to avoid collisions with OrbStack / Docker). The frontend dev server runs on **5173** and proxies `/api`, `/solr`, `/mcp`, `/htroot` and `/ws` to the backend.
 
+## Desktop app (Electron)
+
+A bundled desktop wrapper lives under `electron/`. The Electron main process boots the Node backend **in-process** (same address space, single SQLite handle, WebSocket on the same port), waits for `/api/health`, then opens a `BrowserWindow` pointed at it. Data lives under Electron's standard `app.getPath('userData')` so it survives reinstalls and upgrades.
+
+```bash
+# Run the desktop app against the dev backend (HMR on both sides)
+npm run dev:backend       # in one terminal
+npm run electron:dev      # in another — auto-waits for /api/health
+
+# Run with an embedded backend (useful for testing the packaged layout)
+npm run electron:dev:embed
+
+# Build installers
+npm run electron:build:mac      # → release/YaCy Node-2.0.0-arm64.dmg
+npm run electron:build:win      # → release/YaCy Node-Setup-2.0.0.exe (NSIS)
+npm run electron:build:linux    # → release/YaCy Node-2.0.0.AppImage
+```
+
+### What ships in the installer
+
+| Path                                          | Purpose                                              |
+|-----------------------------------------------|------------------------------------------------------|
+| `resources/app.asar`                          | `electron/main.js` + built `frontend/dist/`         |
+| `resources/app/backend/`                      | Backend source + its own `node_modules/` (express, ws, better-sqlite3, …) |
+| `resources/app/backend/defaults/yacy.*`       | Server-switch config files (no secrets)              |
+| `resources/app/backend/htroot/`               | YaCy-compatible template assets                      |
+| `extra` (NSIS only)                          | Per-user `DATA/` written on first run                |
+
+Runtime data (the `DATA/` tree with the SQLite index, logs, crawl cache) is **never** packed — it is generated under `app.getPath('userData')/DATA/` the first time the user launches the installer.
+
+### Cross-platform notes
+
+- **Windows installer** needs `makensis` to build, which is bundled in `electron-builder` and runs under Wine on macOS. macOS users typically see a 100–300 MB Wine download on the first build (cached under `~/.cache/electron-builder/wine/` on this repo, or `~/Library/Caches/electron-builder/wine/` by default).
+- **better-sqlite3** ships prebuilt binaries for every supported platform inside `node_modules/better-sqlite3/prebuilds/`, so the same installer works on Windows x64, macOS arm64/x64, and major Linux distributions without any local compilation.
+- **Code signing is disabled** by default — Windows shows "Unknown publisher", macOS Gatekeeper will need `xattr -d com.apple.quarantine /Applications/YaCy\ Node.app`. Drop a certificate in `CSC_LINK` / `CSC_KEY_PASSWORD` to opt in.
+
+### Sandbox / CI caveats
+
+- Electron's post-install script downloads the platform binary to `~/.cache/electron/`. On a sandboxed CI runner where that path is read-only, set `npm_config_cache=.npm-cache` and `electron_config_cache=.cache/electron` to redirect both npm and the Electron download to writable directories.
+- The macOS DMG stage uses `hdiutil`, the Windows stage uses Wine — both may fail in a sandbox that blocks Mach ports. In that case run `electron-builder --dir` (or `--win --dir`) to ship the unpacked `Contents/Resources/` / `win-unpacked/` tree as a portable bundle, and have a Windows machine finish the NSIS step.
+
 ## License
 
 GPL-2.0-or-later — same as the original YaCy project.

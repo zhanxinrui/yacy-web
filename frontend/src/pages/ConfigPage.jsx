@@ -10,12 +10,14 @@ import {
     PlusOutlined, DeleteOutlined, EditOutlined
 } from '@ant-design/icons';
 import { configApi, authApi } from '../services/api.js';
+import { useTranslation } from '../hooks/useTranslation.js';
 
 const { Title, Text, Paragraph } = Typography;
 const { TabPane } = Tabs;
 const { TextArea } = Input;
 
 export default function ConfigPage() {
+    const { t } = useTranslation();
     const [config, setConfig] = useState({});
     const [loading, setLoading] = useState(false);
     const [editing, setEditing] = useState(null);
@@ -31,7 +33,7 @@ export default function ConfigPage() {
             const res = await configApi.get();
             setConfig(res.data);
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('configPage.failed') + ': ' + e.message);
         }
         setLoading(false);
     };
@@ -42,7 +44,7 @@ export default function ConfigPage() {
             const res = await authApi.accounts();
             setAccounts(res.data.accounts || []);
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('configPage.failed') + ': ' + e.message);
         }
         setAccountLoading(false);
     };
@@ -66,21 +68,21 @@ export default function ConfigPage() {
         }
         try {
             await configApi.set(key, parsed);
-            message.success(`Config ${key} updated`);
+            message.success(t('configPage.configUpdated', { key }));
             setEditing(null);
             loadConfig();
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('configPage.failed') + ': ' + e.message);
         }
     };
 
     const onDelete = async (key) => {
         try {
             await configApi.remove(key);
-            message.success(`Config ${key} removed`);
+            message.success(t('configPage.configRemoved', { key }));
             loadConfig();
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('configPage.failed') + ': ' + e.message);
         }
     };
 
@@ -92,21 +94,21 @@ export default function ConfigPage() {
                 role: values.role,
                 email: values.email
             });
-            message.success('Account created');
+            message.success(t('configPage.accountCreated'));
             accountForm.resetFields();
             loadAccounts();
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('configPage.accountCreateFailed') + ': ' + e.message);
         }
     };
 
     const onDeleteAccount = async (username) => {
         try {
             await authApi.deleteAccount(username);
-            message.success('Account deleted');
+            message.success(t('configPage.accountDeleted'));
             loadAccounts();
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('configPage.accountDeleteFailed') + ': ' + e.message);
         }
     };
 
@@ -118,36 +120,36 @@ export default function ConfigPage() {
 
     const accountColumns = [
         {
-            title: 'Username',
+            title: t('configPage.accountUsername'),
             dataIndex: 'username',
             key: 'username',
             render: (u) => <Tag color="blue" icon={<UserOutlined />}>{u}</Tag>
         },
         {
-            title: 'Role',
+            title: t('configPage.accountRole'),
             dataIndex: 'role',
             key: 'role',
-            render: (r) => <Tag color={r === 'admin' ? 'gold' : 'default'}>{r || 'user'}</Tag>
+            render: (r) => <Tag color={r === 'admin' ? 'gold' : 'default'}>{r || t('configPage.accountUser')}</Tag>
         },
         {
-            title: 'Email',
+            title: t('configPage.accountEmail'),
             dataIndex: 'email',
             key: 'email',
             ellipsis: true
         },
         {
-            title: 'Created',
+            title: t('configPage.created'),
             dataIndex: 'createdAt',
             key: 'createdAt',
-            render: (t) => t ? new Date(t).toLocaleDateString() : '-'
+            render: (createdAt) => createdAt ? new Date(createdAt).toLocaleDateString() : '-'
         },
         {
-            title: 'Actions',
+            title: t('bookmarksPage.columnActions'),
             key: 'actions',
             width: 80,
             render: (_, r) => (
                 r.username !== 'admin' ? (
-                    <Popconfirm title="Delete this account?" onConfirm={() => onDeleteAccount(r.username)}>
+                    <Popconfirm title={t('configPage.deleteAccountConfirm')} onConfirm={() => onDeleteAccount(r.username)}>
                         <Button danger size="small" icon={<DeleteOutlined />} />
                     </Popconfirm>
                 ) : null
@@ -159,16 +161,16 @@ export default function ConfigPage() {
         <div>
             <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16 }}>
                 <Title level={2} style={{ margin: 0 }}>
-                    <SettingOutlined /> Configuration
+                    <SettingOutlined /> {t('configPage.title')}
                 </Title>
                 <div style={{ flex: 1 }} />
                 <Button icon={<ReloadOutlined />} onClick={() => { loadConfig(); loadAccounts(); }}>
-                    Refresh
+                    {t('common.refresh')}
                 </Button>
             </div>
 
             <Tabs>
-                <TabPane tab="Server config" key="config">
+                <TabPane tab={t('configPage.tabConfig')} key="config">
                     <Card>
                         <Table
                             dataSource={configEntries}
@@ -178,20 +180,20 @@ export default function ConfigPage() {
                             pagination={{ pageSize: 20 }}
                             columns={[
                                 {
-                                    title: 'Key',
+                                    title: t('configPage.keyLabel'),
                                     dataIndex: 'key',
                                     key: 'key',
                                     render: (k) => <Text code style={{ fontSize: 12 }}>{k}</Text>
                                 },
                                 {
-                                    title: 'Type',
+                                    title: t('configPage.typeLabel'),
                                     dataIndex: 'type',
                                     key: 'type',
                                     width: 80,
-                                    render: (t) => <Tag>{t}</Tag>
+                                    render: (type) => <Tag>{type}</Tag>
                                 },
                                 {
-                                    title: 'Value',
+                                    title: t('configPage.valueLabelSimple'),
                                     dataIndex: 'value',
                                     key: 'value',
                                     ellipsis: true,
@@ -201,56 +203,56 @@ export default function ConfigPage() {
                                     }
                                 },
                                 {
-                                    title: 'Actions',
+                                    title: t('bookmarksPage.columnActions'),
                                     key: 'actions',
                                     width: 120,
                                     render: (_, r) => (
                                         <Space>
                                             <Button size="small" icon={<EditOutlined />} onClick={() => onEdit(r.key, r.value)}>
-                                                Edit
+                                                {t('configPage.edit')}
                                             </Button>
-                                            <Popconfirm title="Delete this key?" onConfirm={() => onDelete(r.key)}>
+                                            <Popconfirm title={t('configPage.editKeyConfirm')} onConfirm={() => onDelete(r.key)}>
                                                 <Button size="small" danger icon={<DeleteOutlined />} />
                                             </Popconfirm>
                                         </Space>
                                     )
                                 }
                             ]}
-                            locale={{ emptyText: <Empty description="No config entries" /> }}
+                            locale={{ emptyText: <Empty description={t('configPage.noConfig')} /> }}
                         />
                     </Card>
                 </TabPane>
 
-                <TabPane tab="Accounts" key="accounts">
+                <TabPane tab={t('configPage.tabAccounts')} key="accounts">
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 16 }}>
-                        <Card title={<><PlusOutlined /> New account</>}>
+                        <Card title={<><PlusOutlined /> {t('configPage.newAccount')}</>}>
                             <Form form={accountForm} layout="vertical" onFinish={onCreateAccount} initialValues={{ role: 'user' }}>
-                                <Form.Item name="username" label="Username" rules={[{ required: true, min: 3 }]}>
+                                <Form.Item name="username" label={t('configPage.accountUsername')} rules={[{ required: true, min: 3 }]}>
                                     <Input prefix={<UserOutlined />} />
                                 </Form.Item>
-                                <Form.Item name="password" label="Password" rules={[{ required: true, min: 4 }]}>
+                                <Form.Item name="password" label={t('configPage.accountPassword')} rules={[{ required: true, min: 4 }]}>
                                     <Input.Password />
                                 </Form.Item>
-                                <Form.Item name="email" label="Email">
+                                <Form.Item name="email" label={t('configPage.accountEmail')}>
                                     <Input />
                                 </Form.Item>
-                                <Form.Item name="role" label="Role">
+                                <Form.Item name="role" label={t('configPage.accountRole')}>
                                     <Select
                                         options={[
-                                            { value: 'user', label: 'User' },
-                                            { value: 'admin', label: 'Admin' }
+                                            { value: 'user', label: t('configPage.accountUser') },
+                                            { value: 'admin', label: t('configPage.accountAdmin') }
                                         ]}
                                     />
                                 </Form.Item>
                                 <Form.Item>
                                     <Button type="primary" htmlType="submit" icon={<PlusOutlined />} block>
-                                        Create account
+                                        {t('configPage.createAccount')}
                                     </Button>
                                 </Form.Item>
                             </Form>
                         </Card>
 
-                        <Card title="Accounts">
+                        <Card title={t('configPage.tabAccounts')}>
                             <Table
                                 dataSource={accounts}
                                 columns={accountColumns}
@@ -265,18 +267,18 @@ export default function ConfigPage() {
             </Tabs>
 
             <Modal
-                title={editing ? `Edit ${editing.key}` : 'Edit'}
+                title={editing ? t('configPage.editConfig', { key: editing.key }) : t('configPage.edit')}
                 open={!!editing}
                 onCancel={() => setEditing(null)}
                 onOk={onSaveEdit}
-                okText="Save"
+                okText={t('configPage.save')}
                 width={600}
             >
                 <Form form={editForm} layout="vertical">
-                    <Form.Item name="key" label="Key">
+                    <Form.Item name="key" label={t('configPage.keyLabel')}>
                         <Input disabled />
                     </Form.Item>
-                    <Form.Item name="value" label="Value (JSON will be auto-parsed)">
+                    <Form.Item name="value" label={t('configPage.valueLabel')}>
                         <TextArea rows={6} />
                     </Form.Item>
                 </Form>

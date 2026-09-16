@@ -10,41 +10,46 @@ import {
     RocketOutlined, DatabaseOutlined, ClusterOutlined, RobotOutlined
 } from '@ant-design/icons';
 import { mcpApi, solrApi } from '../services/api.js';
+import { useTranslation } from '../hooks/useTranslation.js';
 
 const { Title, Text, Paragraph } = Typography;
 const { TextArea } = Input;
 const { TabPane } = Tabs;
 
-const SOLR_PARAMS = [
-    { name: 'q', type: 'text', required: true, desc: 'Query string' },
-    { name: 'rows', type: 'number', desc: 'Number of results to return (default 10)' },
-    { name: 'start', type: 'number', desc: 'Offset (default 0)' },
-    { name: 'fl', type: 'text', desc: 'Field list to return (comma-separated)' },
-    { name: 'fq', type: 'text', desc: 'Filter query' },
-    { name: 'sort', type: 'text', desc: 'Sort field (e.g. score desc)' },
-    { name: 'hl', type: 'boolean', desc: 'Highlight matches' },
-    { name: 'hl.fl', type: 'text', desc: 'Highlight fields' },
-    { name: 'defType', type: 'select', options: ['lucene', 'edismax'], desc: 'Query parser' }
-];
+function SOLR_PARAMS(t) {
+    return [
+        { name: 'q', type: 'text', required: true, desc: t('apiPage.param_q') },
+        { name: 'rows', type: 'number', desc: t('apiPage.param_rows') },
+        { name: 'start', type: 'number', desc: t('apiPage.param_start') },
+        { name: 'fl', type: 'text', desc: t('apiPage.param_fl') },
+        { name: 'fq', type: 'text', desc: t('apiPage.param_fq') },
+        { name: 'sort', type: 'text', desc: t('apiPage.param_sort') },
+        { name: 'hl', type: 'boolean', desc: t('apiPage.param_hl') },
+        { name: 'hl.fl', type: 'text', desc: t('apiPage.param_hlfl') },
+        { name: 'defType', type: 'select', options: ['lucene', 'edismax'], desc: t('apiPage.param_defType') }
+    ];
+}
 
-const MCP_TOOLS = [
-    { name: 'search', desc: 'Search the index', params: { q: 'string', limit: 'number?' } },
-    { name: 'crawl', desc: 'Start a crawl', params: { url: 'string', depth: 'number?' } },
-    { name: 'index_stats', desc: 'Get index statistics', params: {} },
-    { name: 'crawl_status', desc: 'Get crawl status', params: { id: 'number' } },
-    { name: 'peer_list', desc: 'List known peers', params: {} },
-    { name: 'system_status', desc: 'Get system status', params: {} },
-    { name: 'suggest', desc: 'Get query suggestions', params: { prefix: 'string' } }
-];
+function MCP_TOOLS(t) {
+    return [
+        { name: 'search', desc: t('apiPage.mcp_tool_search'), params: { q: 'string', limit: 'number?' } },
+        { name: 'crawl', desc: t('apiPage.mcp_tool_crawl'), params: { url: 'string', depth: 'number?' } },
+        { name: 'index_stats', desc: t('apiPage.mcp_tool_indexStats'), params: {} },
+        { name: 'crawl_status', desc: t('apiPage.mcp_tool_crawlStatus'), params: { id: 'number' } },
+        { name: 'peer_list', desc: t('apiPage.mcp_tool_peerList'), params: {} },
+        { name: 'system_status', desc: t('apiPage.mcp_tool_systemStatus'), params: {} },
+        { name: 'suggest', desc: t('apiPage.mcp_tool_suggest'), params: { prefix: 'string' } }
+    ];
+}
 
-function ParamInput({ name, info }) {
+function ParamInput({ name, info, t }) {
     return (
         <Form.Item
             name={name}
             label={
                 <Space>
                     <Text code>{name}</Text>
-                    {info.required && <Tag color="red">required</Tag>}
+                    {info.required && <Tag color="red">{t('apiPage.required')}</Tag>}
                 </Space>
             }
         >
@@ -67,7 +72,7 @@ function ParamInput({ name, info }) {
     );
 }
 
-function ResponseBlock({ data }) {
+function ResponseBlock({ data, t }) {
     if (!data) return null;
     const text = typeof data === 'object' ? JSON.stringify(data, null, 2) : String(data);
     return (
@@ -75,16 +80,16 @@ function ResponseBlock({ data }) {
             title={
                 <Space>
                     <CodeOutlined />
-                    <span>Response</span>
+                    <span>{t('apiPage.response')}</span>
                     <Button
                         size="small"
                         icon={<CopyOutlined />}
                         onClick={() => {
                             navigator.clipboard.writeText(text);
-                            message.success('Copied');
+                            message.success(t('apiPage.copied'));
                         }}
                     >
-                        Copy
+                        {t('apiPage.copy')}
                     </Button>
                 </Space>
             }
@@ -98,6 +103,7 @@ function ResponseBlock({ data }) {
 }
 
 function SolrTab() {
+    const { t } = useTranslation();
     const [form] = Form.useForm();
     const [response, setResponse] = useState(null);
     const [loading, setLoading] = useState(false);
@@ -122,39 +128,40 @@ function SolrTab() {
     return (
         <div>
             <Alert
-                message="Solr-compatible API"
-                description="YaCy Node implements a Solr-compatible /solr/select endpoint. The query parser supports Lucene-style queries. Highlight, faceting and basic Solr params are translated to the local FTS5 backend."
+                message={t('apiPage.solrAlertTitle')}
+                description={t('apiPage.solrAlertDesc')}
                 type="info"
                 showIcon
                 style={{ marginBottom: 16 }}
             />
             <Form form={form} layout="vertical" onFinish={onRun}>
                 <Row gutter={16}>
-                    {SOLR_PARAMS.map((p) => (
+                    {SOLR_PARAMS(t).map((p) => (
                         <Col xs={24} md={12} key={p.name}>
-                            <ParamInput name={p.name} info={p} />
+                            <ParamInput name={p.name} info={p} t={t} />
                         </Col>
                     ))}
                 </Row>
                 <Form.Item>
                     <Button type="primary" htmlType="submit" icon={<PlayCircleOutlined />} loading={loading}>
-                        Run query
+                        {t('apiPage.runQuery')}
                     </Button>
                 </Form.Item>
             </Form>
             <Divider />
-            <ResponseBlock data={response} />
+            <ResponseBlock data={response} t={t} />
         </div>
     );
 }
 
 function MCPTab() {
+    const { t } = useTranslation();
     const [form] = Form.useForm();
     const [response, setResponse] = useState(null);
     const [loading, setLoading] = useState(false);
     const [selectedTool, setSelectedTool] = useState('search');
 
-    const tool = MCP_TOOLS.find((t) => t.name === selectedTool);
+    const tool = MCP_TOOLS(t).find((tool) => tool.name === selectedTool);
 
     const onRun = async (values) => {
         setLoading(true);
@@ -179,18 +186,18 @@ function MCPTab() {
     return (
         <div>
             <Alert
-                message="MCP (Model Context Protocol)"
-                description="MCP tools let AI agents interact with the search engine. The endpoint accepts JSON-RPC 2.0 requests at POST /mcp."
+                message={t('apiPage.mcpAlertTitle')}
+                description={t('apiPage.mcpAlertDesc')}
                 type="info"
                 showIcon
                 style={{ marginBottom: 16 }}
             />
             <Form form={form} layout="vertical" onFinish={onRun} key={selectedTool}>
-                <Form.Item label="Tool">
+                <Form.Item label={t('apiPage.tool')}>
                     <Select
                         value={selectedTool}
                         onChange={(v) => { setSelectedTool(v); form.resetFields(); }}
-                        options={MCP_TOOLS.map((t) => ({ value: t.name, label: `${t.name} - ${t.desc}` }))}
+                        options={MCP_TOOLS(t).map((tool) => ({ value: tool.name, label: `${tool.name} - ${tool.desc}` }))}
                     />
                 </Form.Item>
                 {tool && Object.entries(tool.params).map(([name, type]) => (
@@ -199,93 +206,94 @@ function MCPTab() {
                         name={name}
                         label={<Space><Text code>{name}</Text><Tag>{type}</Tag></Space>}
                     >
-                        <Input placeholder={`${type} value`} />
+                        <Input placeholder={t('apiPage.valuePlaceholder', { type })} />
                     </Form.Item>
                 ))}
                 <Form.Item>
                     <Button type="primary" htmlType="submit" icon={<PlayCircleOutlined />} loading={loading}>
-                        Call tool
+                        {t('apiPage.callTool')}
                     </Button>
                 </Form.Item>
             </Form>
             <Divider />
-            <ResponseBlock data={response} />
+            <ResponseBlock data={response} t={t} />
         </div>
     );
 }
 
 function RESTTab() {
+    const { t } = useTranslation();
     const ENDPOINTS = [
         {
             method: 'GET',
             path: '/api/status',
-            desc: 'System status and stats',
+            desc: t('apiPage.desc_status'),
             example: 'curl http://localhost:8091/api/status'
         },
         {
             method: 'GET',
             path: '/api/search?q=test&limit=10',
-            desc: 'Search the index',
+            desc: t('apiPage.desc_search'),
             example: 'curl "http://localhost:8091/api/search?q=test&limit=10"'
         },
         {
             method: 'GET',
             path: '/api/suggest?q=test',
-            desc: 'Get query suggestions',
+            desc: t('apiPage.desc_suggest'),
             example: 'curl "http://localhost:8091/api/suggest?q=test"'
         },
         {
             method: 'POST',
             path: '/api/crawl/create',
-            desc: 'Create a crawl job',
+            desc: t('apiPage.desc_crawlCreate'),
             example: 'curl -X POST -H "Content-Type: application/json" -d \'{"url":"https://example.com","depth":2}\' http://localhost:8091/api/crawl/create'
         },
         {
             method: 'GET',
             path: '/api/crawl/list',
-            desc: 'List all crawl jobs',
+            desc: t('apiPage.desc_crawlList'),
             example: 'curl http://localhost:8091/api/crawl/list'
         },
         {
             method: 'GET',
             path: '/api/index/stats',
-            desc: 'Index statistics',
+            desc: t('apiPage.desc_indexStats'),
             example: 'curl http://localhost:8091/api/index/stats'
         },
         {
             method: 'POST',
             path: '/api/auth/login',
-            desc: 'Authenticate and get a JWT',
+            desc: t('apiPage.desc_authLogin'),
             example: 'curl -X POST -H "Content-Type: application/json" -d \'{"username":"admin","password":"yacy"}\' http://localhost:8091/api/auth/login'
         },
         {
             method: 'GET',
             path: '/api/peers',
-            desc: 'List P2P peers',
+            desc: t('apiPage.desc_peers'),
             example: 'curl http://localhost:8091/api/peers'
         },
         {
             method: 'GET',
             path: '/solr/select?q=*:*',
-            desc: 'Solr-compatible select',
+            desc: t('apiPage.desc_solr'),
             example: 'curl "http://localhost:8091/solr/select?q=test&rows=5"'
         },
         {
             method: 'POST',
             path: '/mcp',
-            desc: 'MCP JSON-RPC endpoint',
+            desc: t('apiPage.desc_mcp'),
             example: 'curl -X POST -H "Content-Type: application/json" -d \'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"q":"test"}}}\' http://localhost:8091/mcp'
         },
         {
             method: 'POST',
             path: '/api/ai/rag',
-            desc: 'RAG context retrieval',
+            desc: t('apiPage.desc_aiRag'),
             example: 'curl -X POST -H "Content-Type: application/json" -d \'{"query":"decentralized search","limit":5}\' http://localhost:8091/api/ai/rag'
         },
         {
             method: 'GET',
             path: '/proxy?url=...',
-            desc: 'URL proxy',
+            desc: t('apiPage.desc_proxy'),
             example: 'curl "http://localhost:8091/proxy?url=https://example.com"'
         }
     ];
@@ -300,8 +308,8 @@ function RESTTab() {
     return (
         <div>
             <Alert
-                message="REST API"
-                description="The complete REST API for YaCy Node. Most endpoints are public; admin endpoints (auth/*, crawl create/delete) require a Bearer token from /api/auth/login."
+                message={t('apiPage.restAlertTitle')}
+                description={t('apiPage.restAlertDesc')}
                 type="info"
                 showIcon
                 style={{ marginBottom: 16 }}
@@ -319,7 +327,7 @@ function RESTTab() {
                             <div style={{ marginTop: 8, color: '#666' }}>{ep.desc}</div>
                             <details style={{ marginTop: 8 }}>
                                 <summary style={{ cursor: 'pointer', color: '#5090d0' }}>
-                                    <CopyOutlined /> Show curl
+                                    <CopyOutlined /> {t('apiPage.showCurl')}
                                 </summary>
                                 <pre className="code-block" style={{ marginTop: 8, fontSize: 12 }}>
                                     {ep.example}
@@ -334,23 +342,24 @@ function RESTTab() {
 }
 
 export default function APIPage() {
+    const { t } = useTranslation();
     return (
         <div>
             <Title level={2}>
-                <ApiOutlined /> API Explorer
+                <ApiOutlined /> {t('apiPage.title')}
             </Title>
             <Paragraph type="secondary">
-                Try out the Solr-compatible, MCP, and REST APIs in your browser.
+                {t('apiPage.tryItOut')}
             </Paragraph>
 
             <Tabs>
-                <TabPane tab={<><RocketOutlined /> Solr</>} key="solr">
+                <TabPane tab={<><RocketOutlined /> {t('apiPage.tabSolr')}</>} key="solr">
                     <SolrTab />
                 </TabPane>
-                <TabPane tab={<><RobotOutlined /> MCP</>} key="mcp">
+                <TabPane tab={<><RobotOutlined /> {t('apiPage.tabMcp')}</>} key="mcp">
                     <MCPTab />
                 </TabPane>
-                <TabPane tab={<><DatabaseOutlined /> REST</>} key="rest">
+                <TabPane tab={<><DatabaseOutlined /> {t('apiPage.tabRest')}</>} key="rest">
                     <RESTTab />
                 </TabPane>
             </Tabs>

@@ -9,11 +9,13 @@ import {
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { messagesApi } from '../services/api.js';
+import { useTranslation } from '../hooks/useTranslation.js';
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
 
 export default function MessagesPage() {
+    const { t } = useTranslation();
     const [form] = Form.useForm();
     const [messages, setMessages] = useState([]);
     const [stats, setStats] = useState(null);
@@ -28,15 +30,15 @@ export default function MessagesPage() {
             setMessages(res.data.messages || []);
             setStats(res.data.stats || {});
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('messagesPage.failed') + ': ' + e.message);
         }
         setLoading(false);
     };
 
     useEffect(() => {
         load();
-        const t = setInterval(load, 15000);
-        return () => clearInterval(t);
+        const timer = setInterval(load, 15000);
+        return () => clearInterval(timer);
     }, []);
 
     const onSend = async (values) => {
@@ -49,11 +51,11 @@ export default function MessagesPage() {
                 body: values.body,
                 type: values.type || 'public'
             });
-            message.success('Message posted');
+            message.success(t('messagesPage.postSuccess'));
             form.resetFields();
             load();
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('messagesPage.postFailed') + ': ' + e.message);
         }
         setSending(false);
     };
@@ -64,50 +66,50 @@ export default function MessagesPage() {
 
     const columns = [
         {
-            title: 'Type',
+            title: t('messagesPage.columnType'),
             dataIndex: 'type',
             key: 'type',
             width: 90,
-            render: (t) => (
-                <Tag color={t === 'public' ? 'blue' : t === 'private' ? 'gold' : 'purple'}>
-                    {t || 'public'}
+            render: (type) => (
+                <Tag color={type === 'public' ? 'blue' : type === 'private' ? 'gold' : 'purple'}>
+                    {type || t('messagesPage.public')}
                 </Tag>
             )
         },
         {
-            title: 'From',
+            title: t('messagesPage.columnFrom'),
             dataIndex: 'from',
             key: 'from',
             width: 150,
             ellipsis: true
         },
         {
-            title: 'To',
+            title: t('messagesPage.columnTo'),
             dataIndex: 'to',
             key: 'to',
             width: 150,
             ellipsis: true,
-            render: (t) => t || <Tag>public</Tag>
+            render: (to) => to || <Tag>{t('messagesPage.public')}</Tag>
         },
         {
-            title: 'Subject',
+            title: t('messagesPage.columnSubject'),
             dataIndex: 'subject',
             key: 'subject',
             ellipsis: true
         },
         {
-            title: 'Body',
+            title: t('messagesPage.columnBody'),
             dataIndex: 'body',
             key: 'body',
             ellipsis: true,
             render: (b) => <Text type="secondary">{b?.substring(0, 80)}</Text>
         },
         {
-            title: 'Posted',
+            title: t('messagesPage.columnPosted'),
             dataIndex: 'createdAt',
             key: 'createdAt',
             width: 140,
-            render: (t) => t ? dayjs(t).format('MM-DD HH:mm') : '-'
+            render: (createdAt) => createdAt ? dayjs(createdAt).format(t('messagesPage.dateFormat')) : '-'
         }
     ];
 
@@ -115,34 +117,34 @@ export default function MessagesPage() {
         <div>
             <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16 }}>
                 <Title level={2} style={{ margin: 0 }}>
-                    <MessageOutlined /> Message Board
+                    <MessageOutlined /> {t('messagesPage.title')}
                 </Title>
                 <div style={{ flex: 1 }} />
                 <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
-                    Refresh
+                    {t('common.refresh')}
                 </Button>
             </div>
 
             {stats && (
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 16, marginBottom: 16 }}>
                     <Card>
-                        <Text type="secondary">Total messages</Text>
+                        <Text type="secondary">{t('messagesPage.totalMessages')}</Text>
                         <div style={{ fontSize: 24, fontWeight: 600 }}>{stats.total || 0}</div>
                     </Card>
                     <Card>
-                        <Text type="secondary">Public</Text>
+                        <Text type="secondary">{t('messagesPage.public')}</Text>
                         <div style={{ fontSize: 24, fontWeight: 600, color: '#5090d0' }}>
                             {stats.byType?.public || 0}
                         </div>
                     </Card>
                     <Card>
-                        <Text type="secondary">Private</Text>
+                        <Text type="secondary">{t('messagesPage.private')}</Text>
                         <div style={{ fontSize: 24, fontWeight: 600, color: '#faad14' }}>
                             {stats.byType?.private || 0}
                         </div>
                     </Card>
                     <Card>
-                        <Text type="secondary">Last 24h</Text>
+                        <Text type="secondary">{t('messagesPage.last24h')}</Text>
                         <div style={{ fontSize: 24, fontWeight: 600, color: '#52c41a' }}>
                             {stats.recent24h || 0}
                         </div>
@@ -151,32 +153,32 @@ export default function MessagesPage() {
             )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 16 }}>
-                <Card title={<><SendOutlined /> New message</>}>
+                <Card title={<><SendOutlined /> {t('messagesPage.newMessage')}</>}>
                     <Form form={form} layout="vertical" onFinish={onSend} initialValues={{ type: 'public' }}>
-                        <Form.Item name="from" label="From">
-                            <Input placeholder="admin" />
+                        <Form.Item name="from" label={t('messagesPage.from')}>
+                            <Input placeholder={t('messagesPage.senderPlaceholder')} />
                         </Form.Item>
-                        <Form.Item name="to" label="To (leave blank for public)">
-                            <Input placeholder="peer hash or username" />
+                        <Form.Item name="to" label={t('messagesPage.recipientHint')}>
+                            <Input placeholder={t('messagesPage.recipientPlaceholder')} />
                         </Form.Item>
-                        <Form.Item name="type" label="Type">
+                        <Form.Item name="type" label={t('messagesPage.type')}>
                             <Select
                                 options={[
-                                    { value: 'public', label: 'Public' },
-                                    { value: 'private', label: 'Private' },
-                                    { value: 'broadcast', label: 'Broadcast' }
+                                    { value: 'public', label: t('messagesPage.public') },
+                                    { value: 'private', label: t('messagesPage.private') },
+                                    { value: 'broadcast', label: t('messagesPage.broadcast') }
                                 ]}
                             />
                         </Form.Item>
-                        <Form.Item name="subject" label="Subject">
-                            <Input placeholder="Subject" />
+                        <Form.Item name="subject" label={t('messagesPage.subject')}>
+                            <Input placeholder={t('messagesPage.subjectPlaceholder')} />
                         </Form.Item>
-                        <Form.Item name="body" label="Message" rules={[{ required: true }]}>
-                            <TextArea rows={6} placeholder="Your message..." />
+                        <Form.Item name="body" label={t('messagesPage.body')} rules={[{ required: true }]}>
+                            <TextArea rows={6} placeholder={t('messagesPage.messagePlaceholder')} />
                         </Form.Item>
                         <Form.Item>
                             <Button type="primary" htmlType="submit" icon={<SendOutlined />} loading={sending} block>
-                                Post message
+                                {t('messagesPage.postMessage')}
                             </Button>
                         </Form.Item>
                     </Form>
@@ -186,17 +188,17 @@ export default function MessagesPage() {
                     title={
                         <Space>
                             <InboxOutlined />
-                            <span>Messages</span>
+                            <span>{t('messagesPage.messagesTitle')}</span>
                             <Select
                                 size="small"
                                 value={filter}
                                 onChange={setFilter}
                                 style={{ width: 120 }}
                                 options={[
-                                    { value: 'all', label: 'All' },
-                                    { value: 'public', label: 'Public' },
-                                    { value: 'private', label: 'Private' },
-                                    { value: 'broadcast', label: 'Broadcast' }
+                                    { value: 'all', label: t('messagesPage.all') },
+                                    { value: 'public', label: t('messagesPage.public') },
+                                    { value: 'private', label: t('messagesPage.private') },
+                                    { value: 'broadcast', label: t('messagesPage.broadcast') }
                                 ]}
                             />
                         </Space>
@@ -209,7 +211,7 @@ export default function MessagesPage() {
                         loading={loading}
                         size="small"
                         pagination={{ pageSize: 10 }}
-                        locale={{ emptyText: <Empty description="No messages" /> }}
+                        locale={{ emptyText: <Empty description={t('messagesPage.noMessages')} /> }}
                     />
                 </Card>
             </div>

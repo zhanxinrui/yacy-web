@@ -10,10 +10,12 @@ import {
 import ReactECharts from 'echarts-for-react';
 import dayjs from 'dayjs';
 import { statusApi, indexApi, crawlApi, peerApi } from '../services/api.js';
+import { useTranslation } from '../hooks/useTranslation.js';
 
 const { Title, Text } = Typography;
 
 export default function StatusPage() {
+    const { t } = useTranslation();
     const [status, setStatus] = useState(null);
     const [index, setIndex] = useState(null);
     const [crawls, setCrawls] = useState(null);
@@ -44,7 +46,7 @@ export default function StatusPage() {
     }, []);
 
     const pieOption = {
-        title: { text: 'Crawl status', left: 'center', textStyle: { fontSize: 14 } },
+        title: { text: t('status.crawlStatus'), left: 'center', textStyle: { fontSize: 14 } },
         tooltip: { trigger: 'item' },
         legend: { bottom: 0 },
         series: [{
@@ -53,13 +55,23 @@ export default function StatusPage() {
             avoidLabelOverlap: false,
             itemStyle: { borderRadius: 4, borderColor: '#fff', borderWidth: 2 },
             data: crawls?.byStatus
-                ? Object.entries(crawls.byStatus).map(([k, v]) => ({ name: k, value: v }))
+                ? Object.entries(crawls.byStatus).map(([k, v]) => {
+                    const labelMap = {
+                        running: t('crawlPage.statusRunning'),
+                        queued: t('crawlPage.statusQueued'),
+                        finished: t('crawlPage.statusFinished'),
+                        failed: t('crawlPage.statusFailed'),
+                        paused: t('crawlPage.statusPaused'),
+                        cancelled: t('crawlPage.statusCancelled')
+                    };
+                    return { name: labelMap[k] || k, value: v };
+                })
                 : []
         }]
     };
 
     const barOption = {
-        title: { text: 'Crawl history (last 7 days)', left: 'center', textStyle: { fontSize: 14 } },
+        title: { text: t('status.crawlHistory7d'), left: 'center', textStyle: { fontSize: 14 } },
         tooltip: { trigger: 'axis' },
         grid: { top: 40, left: 50, right: 30, bottom: 30 },
         xAxis: { type: 'category', data: crawls?.history?.map((h) => h.date) || [] },
@@ -75,11 +87,11 @@ export default function StatusPage() {
         <div>
             <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16 }}>
                 <Title level={2} style={{ margin: 0 }}>
-                    <DashboardOutlined /> System Status
+                    <DashboardOutlined /> {t('status.title')}
                 </Title>
                 <div style={{ flex: 1 }} />
                 <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
-                    Refresh
+                    {t('common.refresh')}
                 </Button>
             </div>
 
@@ -87,8 +99,8 @@ export default function StatusPage() {
                 <Col xs={24} sm={12} md={6}>
                     <Card>
                         <Statistic
-                            title="Server status"
-                            value={status?.status || 'running'}
+                            title={t('status.serverStatus')}
+                            value={status?.status || t('status.running')}
                             valueStyle={{ color: '#3f8600' }}
                             prefix={<CheckCircleOutlined />}
                         />
@@ -97,9 +109,9 @@ export default function StatusPage() {
                 <Col xs={24} sm={12} md={6}>
                     <Card>
                         <Statistic
-                            title="Uptime"
+                            title={t('status.uptime')}
                             value={status?.uptime ? Math.floor(status.uptime / 60) : 0}
-                            suffix="min"
+                            suffix={t('status.minutes')}
                             prefix={<ClockCircleOutlined />}
                         />
                     </Card>
@@ -107,7 +119,7 @@ export default function StatusPage() {
                 <Col xs={24} sm={12} md={6}>
                     <Card>
                         <Statistic
-                            title="Total URLs"
+                            title={t('status.totalUrls')}
                             value={index?.urls?.total || 0}
                             prefix={<DatabaseOutlined />}
                         />
@@ -116,7 +128,7 @@ export default function StatusPage() {
                 <Col xs={24} sm={12} md={6}>
                     <Card>
                         <Statistic
-                            title="P2P Peers"
+                            title={t('status.p2pPeers')}
                             value={peers?.peers?.length || 0}
                             prefix={<ClusterOutlined />}
                         />
@@ -126,20 +138,20 @@ export default function StatusPage() {
 
             <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
                 <Col xs={24} md={12}>
-                    <Card title="Crawl status">
+                    <Card title={t('status.crawlStatus')}>
                         {crawls?.byStatus && Object.keys(crawls.byStatus).length > 0 ? (
                             <ReactECharts option={pieOption} style={{ height: 300 }} />
                         ) : (
-                            <Empty text="No crawl data" />
+                            <Empty text={t('status.noCrawlData')} />
                         )}
                     </Card>
                 </Col>
                 <Col xs={24} md={12}>
-                    <Card title="Crawl history">
+                    <Card title={t('status.crawlHistory')}>
                         {crawls?.history && crawls.history.length > 0 ? (
                             <ReactECharts option={barOption} style={{ height: 300 }} />
                         ) : (
-                            <Empty text="No history available" />
+                            <Empty text={t('status.noHistory')} />
                         )}
                     </Card>
                 </Col>
@@ -147,51 +159,58 @@ export default function StatusPage() {
 
             <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
                 <Col xs={24} md={12}>
-                    <Card title="Index statistics">
+                    <Card title={t('status.indexStats')}>
                         <Row gutter={[16, 16]}>
                             <Col span={12}>
                                 <Statistic
-                                    title="Unique URLs"
+                                    title={t('status.uniqueUrls')}
                                     value={index?.urls?.total || 0}
                                     prefix={<DatabaseOutlined />}
                                 />
                             </Col>
                             <Col span={12}>
                                 <Statistic
-                                    title="Total words"
-                                    value={index?.index?.totalWords || 0}
+                                    title={t('status.totalWords')}
+                                    value={index?.index?.words || index?.index?.totalWords || 0}
                                     prefix={<RiseOutlined />}
                                 />
                             </Col>
                             <Col span={12}>
                                 <Statistic
-                                    title="RWI entries"
+                                    title={t('status.rwiEntries')}
                                     value={index?.index?.rwi || 0}
                                 />
                             </Col>
                             <Col span={12}>
                                 <Statistic
-                                    title="Citations"
+                                    title={t('status.citations')}
                                     value={index?.urls?.citations || 0}
                                 />
                             </Col>
                         </Row>
                         {index?.urls?.byStatus && (
                             <div style={{ marginTop: 16 }}>
-                                <Text type="secondary">By status:</Text>
+                                <Text type="secondary">{t('status.byStatus')}</Text>
                                 <div style={{ marginTop: 8 }}>
-                                    {Object.entries(index.urls.byStatus).map(([k, v]) => (
-                                        <Tag key={k} color="blue" style={{ marginBottom: 4 }}>
-                                            {k}: {v}
-                                        </Tag>
-                                    ))}
+                                    {Object.entries(index.urls.byStatus).map(([k, v]) => {
+                                        const labelMap = {
+                                            indexed: t('status.byStatusIndexed'),
+                                            failed: t('status.byStatusFailed'),
+                                            pending: t('status.byStatusPending')
+                                        };
+                                        return (
+                                            <Tag key={k} color="blue" style={{ marginBottom: 4 }}>
+                                                {labelMap[k] || k}: {v}
+                                            </Tag>
+                                        );
+                                    })}
                                 </div>
                             </div>
                         )}
                     </Card>
                 </Col>
                 <Col xs={24} md={12}>
-                    <Card title="Server configuration">
+                    <Card title={t('status.serverConfig')}>
                         <Table
                             size="small"
                             pagination={false}
@@ -201,8 +220,8 @@ export default function StatusPage() {
                                 value: typeof v === 'object' ? JSON.stringify(v) : String(v)
                             })).slice(0, 12) : []}
                             columns={[
-                                { title: 'Property', dataIndex: 'name', key: 'name' },
-                                { title: 'Value', dataIndex: 'value', key: 'value', ellipsis: true }
+                                { title: t('status.property'), dataIndex: 'name', key: 'name' },
+                                { title: t('status.value'), dataIndex: 'value', key: 'value', ellipsis: true }
                             ]}
                         />
                     </Card>

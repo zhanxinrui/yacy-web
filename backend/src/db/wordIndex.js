@@ -64,7 +64,7 @@ export function lookupWord(query) {
     let m;
     while ((m = phraseRe.exec(trimmed)) !== null) {
         const phrase = m[1].trim().toLowerCase();
-        if (phrase) tokens.push({ kind: 'phrase', value: phrase });
+        if (phrase) tokens.push(..._expandCJKPhrase(phrase));
     }
     const remaining = trimmed.replace(phraseRe, ' ')
         .replace(/[+\-]/g, ' ')
@@ -72,11 +72,46 @@ export function lookupWord(query) {
         .trim();
     for (const t of remaining.split(/\s+/).filter(Boolean)) {
         const w = t.toLowerCase();
-        if (w.length >= 1) tokens.push({ kind: 'word', value: w });
+        if (w.length >= 1) tokens.push(..._expandCJKPhrase(w));
     }
     if (tokens.length === 0) return [];
 
     return _lookupWordTokens(db, tokens);
+}
+
+// CJK character ranges (Chinese / Japanese / Korean).
+const CJK_RANGE_STR = '\\u4e00-\\u9fff\\u3400-\\u4dbf\\u3040-\\u309f\\u30a0-\\u30ff\\uac00-\\ud7af';
+const CJK_CHAR_RE = new RegExp(`[${CJK_RANGE_STR}]`);
+
+/**
+ * For CJK input, expand into bigrams so partial-substring matches work.
+ * - 1 char  -> just the char (searched via LIKE fallback since FTS5 has no
+ *              single-char tokens for the index)
+ * - 2 chars -> the 2-char token (a bigram)
+ * - N chars  -> N-1 overlapping 2-char tokens, intersected as AND
+ *
+ * For Latin input, returns the single word as-is.
+ */
+function _expandCJKPhrase(text) {
+    if (!text || !CJK_CHAR_RE.test(text)) {
+        return [{ kind: 'word', value: text }];
+    }
+    // Strip non-CJK chars from the term (handles "搜索 test" cleanly).
+    const cjkOnly = text.match(new RegExp(`[${CJK_RANGE_STR}]+`, 'g'));
+    if (!cjkOnly) return [{ kind: 'word', value: text }];
+    const out = [];
+    for (const run of cjkOnly) {
+        if (run.length === 1) {
+            // Single CJK char — index lookup will fall back to LIKE on the
+            // word column.
+            out.push({ kind: 'word', value: run });
+        } else {
+            for (let i = 0; i < run.length - 1; i++) {
+                out.push({ kind: 'word', value: run.slice(i, i + 2) });
+            }
+        }
+    }
+    return out;
 }
 
 function _lookupWordTokens(db, tokens) {
@@ -108,19 +143,29 @@ function _lookupWordTokens(db, tokens) {
 function _tokenSet(db, token) {
     const map = new Map();
     if (token.kind === 'word') {
+        const v = token.value;
+        const isCJK1 = v.length === 1 && CJK_CHAR_RE.test(v);
         // FTS5 MATCH on a single term returns rows whose 'word' column contains that term.
         try {
             const rows = db.prepare(
                 'SELECT url_hash, bm25(rwi_fts) AS score FROM rwi_fts WHERE rwi_fts MATCH ? ORDER BY score'
-            ).all(JSON.stringify(token.value));
+            ).all(JSON.stringify(v));
             for (const r of rows) map.set(r.url_hash, r.score);
         } catch (_) { /* fall through to LIKE */ }
         if (map.size === 0) {
-            // SQL fallback: case-insensitive equality/LIKE on the raw word column
-            const eq = db.prepare(
-                'SELECT url_hash, -1.0 AS score FROM rwi_fts WHERE word = ? OR word LIKE ? OR word LIKE ?'
-            ).all(token.value, token.value, token.value + '%');
-            for (const r of eq) map.set(r.url_hash, r.score);
+            // SQL fallback. For a 1-char CJK query we have to substring-match
+            // inside the bigram column (e.g. "中" -> any word containing 中).
+            if (isCJK1) {
+                const eq = db.prepare(
+                    'SELECT url_hash, -1.0 AS score FROM rwi_fts WHERE word LIKE ?'
+                ).all('%' + v + '%');
+                for (const r of eq) map.set(r.url_hash, r.score);
+            } else {
+                const eq = db.prepare(
+                    'SELECT url_hash, -1.0 AS score FROM rwi_fts WHERE word = ? OR word LIKE ? OR word LIKE ?'
+                ).all(v, v, v + '%');
+                for (const r of eq) map.set(r.url_hash, r.score);
+            }
         }
     } else {
         // Phrase: try FTS5 phrase match first
@@ -131,8 +176,11 @@ function _tokenSet(db, token) {
             for (const r of rows) map.set(r.url_hash, r.score);
         } catch (_) { /* fall through */ }
         if (map.size === 0) {
-            // Fallback: any constituent word
-            for (const w of token.value.split(/\s+/).filter(Boolean)) {
+            // Fallback: any constituent token. For CJK phrases we expand into
+            // bigrams so partial-substring matching still works.
+            const subTokens = _expandCJKPhrase(token.value);
+            for (const sub of subTokens) {
+                const w = sub.value;
                 try {
                     const rows = db.prepare(
                         'SELECT url_hash, bm25(rwi_fts) AS score FROM rwi_fts WHERE rwi_fts MATCH ?'

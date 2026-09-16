@@ -1,0 +1,112 @@
+# electron-builder configuration
+# Documentation: https://www.electron.build/configuration/configuration
+appId: net.yacy.node
+productName: YaCy Node
+copyright: Copyright (c) 2026 YaCy contributors
+# Default off — scripts/build-windows-native.js swaps in the correct
+# prebuilt binding before electron-builder runs, and we don't want
+# electron-builder to stomp that by recompiling against the host arch.
+# The Mac script turns it back on for the macOS build.
+npmRebuild: false
+
+asar: true
+
+# The backend now lives under extraResources (a real directory on
+# disk), so there's nothing left inside the asar that needs to be
+# unpacked for native bindings. Kept here as a no-op for clarity.
+asarUnpack: []
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - "package.json"
+  # The Electron main/preload scripts stay inside the asar (they're the
+  # entry points the OS launches). The frontend build, however, lives
+  # under extraResources (see below) so the embedded backend can serve
+  # it from a real filesystem path — `express.static` cannot read
+  # inside an asar archive, so without this move the backend falls
+  # back to the legacy YaCy servlet router and the React UI never
+  # appears inside the Electron window.
+  - "electron/**/*"
+  - "!frontend/src/**"
+  - "!**/__tests__/**"
+  - "!**/*.map"
+  - "!**/*.tsbuildinfo"
+
+extraResources:
+  # The whole backend (with its sibling node_modules tree) ships as
+  # an extraResource so it lives at process.resourcesPath/app/backend
+  # at runtime — exactly where electron/main.js looks for it.
+  - from: "backend"
+    to: "app/backend"
+    filter:
+      - "**/*"
+      # Runtime data is generated on first launch, not shipped.
+      - "!data/**"
+      # Don't ship the example conf — main.js picks up its real one
+      # from app.getPath('userData') on first boot.
+      - "!defaults/yacy.conf"
+      # Packaging-time helpers.
+      - "!test/**"
+  # Frontend build also lives outside the asar so the backend can
+  # serve it via express.static from process.resourcesPath/app/frontend/dist.
+  - from: "frontend/dist"
+    to: "app/frontend/dist"
+  # Icons (icon.ico for Windows tray, icon.png as cross-platform fallback).
+  # electron/main.js reads process.resourcesPath/app/build/icon.ico when
+  # running inside the packaged app.
+  - from: "build"
+    to: "app/build"
+    filter:
+      - "icon.ico"
+      - "icon.png"
+      - "icon_*.png"
+
+# Inject the backend entry as the main electron entry, so the asar
+# layout matches what main.js expects (`process.resourcesPath/app/backend`).
+extraMetadata:
+  main: "electron/main.js"
+
+# ---- Windows (NSIS) ----
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: "${productName}-Setup-${version}.${ext}"
+  # No signing — drop the certificate in CSC_LINK_PASSWORD env var
+  # when you have one. Without it the installer will say "Unknown
+  # publisher", which is the expected behaviour.
+  signingHashAlgorithms: null
+  # NOTE: leave `signAndEditExecutable` at its default (true) so
+  # electron-builder invokes rcedit (via wine on macOS hosts) to embed
+  # the icon.ico + version info into the .exe and the NSIS installer's
+  # shortcuts/Start-menu tiles. If rcedit crashes inside a sandboxed
+  # build environment, run the build outside the sandbox (e.g. with
+  # `required_permissions: 'all'` in the Agent tooling) so wine can
+  # spawn its helper processes.
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  allowElevation: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: YaCy Node
+  uninstallDisplayName: YaCy Node
+  deleteAppDataOnUninstall: false
+  artifactName: "${productName}-Setup-${version}.${ext}"
+
+# ---- macOS (used during macOS validation only; user only needs Win) ----
+mac:
+  target: dmg
+  icon: build/icon.icns
+  category: public.app-category.developer-tools
+  artifactName: "${productName}-${version}-${arch}.${ext}"
+
+# Honour package.json fields
+buildVersion: "2.0.0"

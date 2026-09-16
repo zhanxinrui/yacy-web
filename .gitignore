@@ -34,9 +34,21 @@ out/
 *.min.js
 *.min.css
 
+# electron-builder artifacts
+release/
+dist-electron/
+.cache/
+
 # 前端构建 (Vite + React)
 frontend/dist/
 frontend/.vite/
+
+# App icons used by electron-builder (must be present even though
+# the rest of `build/` is generated at runtime).
+!build/icon.ico
+!build/icon.icns
+!build/icon.png
+!build/icon.iconset/*.png
 
 # ============================================================
 # 后端运行时数据 / Runtime data

@@ -1,7 +1,6 @@
 // src/utils/HTMLToolkit.js
 // HTML utilities - mirroring net.yacy.document.parser.htmlParserScraper
 import * as cheerio from 'cheerio';
-import sanitizeHtml from 'sanitize-html';
 import { getDomain, getSubdomain } from 'tldts';
 
 export function parseHTML(html, baseUrl) {
@@ -118,14 +117,6 @@ export function extractLinks($, baseUrl) {
         if (url) links.add(url);
     });
     return Array.from(links);
-}
-
-/**
- * Strip HTML to plain text safely.
- */
-export function stripHTML(html) {
-    return sanitizeHtml(html || '', { allowedTags: [], allowedAttributes: {} })
-        .replace(/\s+/g, ' ').trim();
 }
 
 /**

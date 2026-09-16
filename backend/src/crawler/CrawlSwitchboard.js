@@ -1,6 +1,19 @@
 // src/crawler/CrawlSwitchboard.js
 // Crawl switchboard / manager. Equivalent to net.yacy.crawler.CrawlSwitchboard
 // Handles crawl jobs, queue management, and worker coordination.
+//
+// This module is now a **compatibility layer** over the global Frontier.
+// The legacy crawl-centric worker loop (_runCrawl / _worker) has been
+// replaced by a pool of persistent FrontierWorker instances that pull
+// from the global frontier table. createCrawl() still works — it just
+// enqueues the seed URL into the frontier instead of starting a
+// dedicated worker.
+//
+// Watchdog & retry:
+//   - Frontier.recoverStaleFetching() runs every 30s to reset rows
+//     stuck in state='fetching' after a crash.
+//   - Frontier.fail() applies exponential backoff on transient errors.
+//   - Hard failures (4xx, robots, SSRF block) are NOT retried.
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
 import { getDB } from '../db/database.js';
@@ -12,6 +25,46 @@ import { hashUrl, upsertUrl, markIndexed } from '../db/urlStore.js';
 import { addRWI } from '../db/wordIndex.js';
 import { incrementCounter, setCounter, eventLog } from '../db/database.js';
 import { getServerSwitch } from '../core/serverSwitch.js';
+import { getFrontier } from './Frontier.js';
+import { startFrontierWorkers, stopFrontierWorkers, frontierWorkerStats } from './FrontierWorker.js';
+import { startRecrawlScheduler, stopRecrawlScheduler } from './RecrawlScheduler.js';
+
+// Errors that indicate a deterministic SSRF / protocol rejection.
+// These should NEVER be retried — retrying would either waste attempts
+// or trigger the same block repeatedly (e.g. repeatedly probing a
+// private host that the LAN toggle forgot to enable).
+const NON_RETRYABLE_ERROR_RE = /localhost_blocked|private_host_blocked|robots_disallowed|invalid_url/i;
+
+function _isRetryableError(result) {
+    // Network layer errors: result.error is set, status stays 0.
+    // The fetchURL contract is "status=0 means we never got an HTTP
+    // response" so all of those (DNS failure, ECONNREFUSED,
+    // ECONNRESET, ETIMEDOUT, socket hang up, etc.) are retryable.
+    if (result.error) {
+        if (result.status === 0) {
+            if (NON_RETRYABLE_ERROR_RE.test(result.error)) return false;
+            return true;
+        }
+        // result.error populated + non-zero status is unusual but
+        // happens for contentType errors — treat as transient.
+        if (NON_RETRYABLE_ERROR_RE.test(result.error)) return false;
+        return true;
+    }
+    // HTTP layer errors: 5xx and 429 are transient.
+    if (result.status >= 500 && result.status < 600) return true;
+    if (result.status === 429) return true;
+    // Anything else (2xx / 3xx handled separately, 4xx deterministic)
+    // is not retryable.
+    return false;
+}
+
+// Exponential backoff with a hard cap. The first retry waits 5s,
+// then 10s, 20s, 40s, and caps at 60s. attempts is 1-based
+// (attempts=1 is the initial failure we're reacting to).
+function _computeBackoff(attempts, maxMs = 60000) {
+    const n = Math.max(0, attempts - 1);
+    return Math.min(maxMs, 5000 * Math.pow(2, n));
+}
 
 export class CrawlManager extends EventEmitter {
     constructor() {
@@ -21,20 +74,36 @@ export class CrawlManager extends EventEmitter {
         this.activeCrawls = new Map(); // crawl_id -> { abort flag }
         this.stats = { pagesCrawled: 0, pagesFailed: 0, bytesReceived: 0 };
         this._intervalHandle = null;
+        // Watchdog tick — scans for stalled crawls / stuck
+        // 'fetching' queue rows every 30 seconds. Independent from
+        // the main _runTick loop so a single stalled crawl can never
+        // block the rest of the manager.
+        this._watchdogHandle = null;
     }
 
     start() {
         if (this.running) return;
         this.running = true;
         ConcurrentLog.config('CRAWLER', 'Crawl manager started');
-        this._intervalHandle = setInterval(() => this._runTick(), 1000);
+        // Start the persistent frontier worker pool. These workers
+        // never exit — they sleep when the frontier is empty and
+        // wake up every second to check for new URLs.
+        startFrontierWorkers();
+        // Start the recrawl scheduler (freshness / ever-fresh queue).
+        startRecrawlScheduler();
+        // Legacy crawl-queue watchdog: still runs every 30s to mark
+        // stalled crawls and reset orphaned crawl_queue rows. The
+        // frontier has its own watchdog inside startFrontierWorkers.
+        this._watchdogHandle = setInterval(() => this._runWatchdog(), 30000);
     }
 
     stop() {
         this.running = false;
-        if (this._intervalHandle) {
-            clearInterval(this._intervalHandle);
-            this._intervalHandle = null;
+        stopFrontierWorkers();
+        stopRecrawlScheduler();
+        if (this._watchdogHandle) {
+            clearInterval(this._watchdogHandle);
+            this._watchdogHandle = null;
         }
         for (const ctx of this.activeCrawls.values()) {
             if (ctx.abort) ctx.abort.aborted = true;
@@ -65,6 +134,12 @@ export class CrawlManager extends EventEmitter {
 
     async _runCrawl(crawl) {
         const db = getDB();
+        // Recover any queue rows that were left in `status='fetching'`
+        // by a previous process (crash, OOM, restart mid-fetch).
+        // Without this, an orphaned row blocks its parent crawl
+        // forever because the worker only picks `status='pending'`.
+        this._recoverOrphans(crawl.id);
+
         const concurrency = Math.min(this.sb.getInt('crawl.concurrency', 4), crawl.max_pages > 0 ? Math.min(4, crawl.max_pages) : 4);
         ConcurrentLog.info('CRAWLER', `Starting crawl #${crawl.id} "${crawl.name}" concurrency=${concurrency}`);
         db.prepare(`UPDATE crawls SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = ?`).run(Date.now(), crawl.id);
@@ -96,6 +171,12 @@ export class CrawlManager extends EventEmitter {
 
     async _worker(crawl, ctx) {
         const db = getDB();
+        // Per-crawl retry budget. Falls back to the manager default if
+        // the crawler was created before this column existed.
+        const maxAttempts = Number.isFinite(crawl.max_attempts) && crawl.max_attempts > 0
+            ? crawl.max_attempts
+            : (parseInt(this.sb.getConfig('crawl.maxAttempts', '3'), 10) || 3);
+        const maxBackoff = parseInt(this.sb.getConfig('crawl.retryMaxBackoffMs', '60000'), 10) || 60000;
         while (true) {
             // Pick next pending URL
             const task = db.prepare(`
@@ -106,7 +187,13 @@ export class CrawlManager extends EventEmitter {
             `).get(crawl.id, Date.now());
             if (!task) return;
 
-            db.prepare(`UPDATE crawl_queue SET status = 'fetching', updated_at = ? WHERE id = ?`).run(Date.now(), task.id);
+            // Mark this row as actively fetching. `started_at` lets
+            // the watchdog distinguish "currently in-flight" from
+            // "stuck since the last crash".
+            const fetchStartedAt = Date.now();
+            db.prepare(`UPDATE crawl_queue SET status = 'fetching', started_at = ?, updated_at = ? WHERE id = ?`)
+              .run(fetchStartedAt, fetchStartedAt, task.id);
+            this._bumpHeartbeat(crawl.id, task.url);
 
             // Per-host count check
             let host = '';
@@ -124,44 +211,80 @@ export class CrawlManager extends EventEmitter {
             const result = await fetchURL(task.url, {
                 timeout: crawl.crawler_timeout || 30000,
                 maxBytes: (crawl.max_file_size || 32) * 1024 * 1024,
-                userAgent: 'YaCy/2.0 (Node; +https://yacy.net)'
+                userAgent: 'YaCy/2.0 (Node; +https://yacy.net)',
+                // LAN auto-discovery stores this flag so the worker
+                // can skip the RFC1918 guard for the whole crawl.
+                allowPrivateHosts: !!crawl.allow_private_hosts
             });
 
-            if (result.error) {
-                db.prepare(`UPDATE crawl_queue SET status = 'failed', last_error = ?, attempts = attempts + 1, updated_at = ? WHERE id = ?`)
+            // Heartbeat: even failures count as activity, otherwise a
+            // sequence of hard-fails looks identical to a stalled
+            // worker from the UI.
+            this._bumpHeartbeat(crawl.id, task.url);
+
+            // 1) Hard, deterministic failures: SSRF guards, robots
+            //    block, invalid URL. Never retry.
+            if (result.error && NON_RETRYABLE_ERROR_RE.test(result.error)) {
+                db.prepare(`UPDATE crawl_queue SET status='failed', last_error=?, attempts=attempts+1, updated_at=? WHERE id=?`)
                     .run(result.error, Date.now(), task.id);
-                db.prepare(`UPDATE crawls SET pages_failed = pages_failed + 1 WHERE id = ?`).run(crawl.id);
+                db.prepare(`UPDATE crawls SET pages_failed=pages_failed+1, last_activity_at=?, current_url=? WHERE id=?`)
+                    .run(Date.now(), task.url, crawl.id);
                 this.stats.pagesFailed++;
                 continue;
             }
-            if (result.status < 200 || result.status >= 400) {
-                db.prepare(`UPDATE crawl_queue SET status = 'failed', last_error = ?, attempts = attempts + 1, updated_at = ? WHERE id = ?`)
-                    .run(`HTTP ${result.status}`, Date.now(), task.id);
-                db.prepare(`UPDATE crawls SET pages_failed = pages_failed + 1 WHERE id = ?`).run(crawl.id);
-                this.stats.pagesFailed++;
-                // Save failure record in urls
+
+            // 2) Transient / HTTP failures — decide retry vs fail.
+            const attempts = (task.attempts || 0) + 1;
+            const retryable = _isRetryableError(result);
+            const statusForLast = Number.isFinite(result.status) ? result.status : 0;
+            const errMsg = result.error || `HTTP ${statusForLast}`;
+
+            if (retryable && attempts < maxAttempts) {
+                // Schedule a retry via next_fetch_at. The worker pick
+                // query already filters `next_fetch_at <= now`, so
+                // this row is invisible to workers until the backoff
+                // elapses. We DON'T bump pages_failed because the
+                // URL hasn't permanently failed yet.
+                const backoffMs = _computeBackoff(attempts, maxBackoff);
+                db.prepare(`UPDATE crawl_queue SET status='pending', last_error=?, attempts=?, next_fetch_at=?, updated_at=? WHERE id=?`)
+                    .run(errMsg, attempts, Date.now() + backoffMs, Date.now(), task.id);
+                ConcurrentLog.fine('CRAWLER',
+                    `Retry ${attempts}/${maxAttempts} for ${task.url} in ${backoffMs}ms (${errMsg})`);
+                continue;
+            }
+
+            // 3) Retries exhausted, or non-retryable status code.
+            db.prepare(`UPDATE crawl_queue SET status='failed', last_error=?, attempts=?, updated_at=? WHERE id=?`)
+                .run(errMsg, attempts, Date.now(), task.id);
+            db.prepare(`UPDATE crawls SET pages_failed=pages_failed+1, last_activity_at=?, current_url=? WHERE id=?`)
+                .run(Date.now(), task.url, crawl.id);
+            this.stats.pagesFailed++;
+            // Record HTTP failure in urls (network errors with status=0
+            // are skipped — no useful HTTP status to record).
+            if (statusForLast >= 100 && statusForLast < 600) {
                 upsertUrl({
                     url: task.url,
                     normalized_url: task.url,
                     host,
-                    http_status: result.status,
-                    failure_reason: `HTTP ${result.status}`,
+                    http_status: statusForLast,
+                    failure_reason: errMsg,
                     last_crawled: Date.now()
                 });
-                continue;
             }
+            continue;
 
             // Parse & index
             try {
                 const doc = parseDocument(Buffer.from(result.body), result.contentType, result.url);
                 await this._indexDocument(crawl, task, doc, result, ctx.linkCtx);
-                db.prepare(`UPDATE crawls SET pages_crawled = pages_crawled + 1, bytes_received = bytes_received + ? WHERE id = ?`)
-                    .run(doc.contentLength || 0, crawl.id);
+                db.prepare(`UPDATE crawls SET pages_crawled = pages_crawled + 1, bytes_received = bytes_received + ?, last_activity_at = ?, current_url = ? WHERE id = ?`)
+                    .run(doc.contentLength || 0, Date.now(), task.url, crawl.id);
                 this.stats.pagesCrawled++;
                 this.stats.bytesReceived += doc.contentLength || 0;
             } catch (e) {
                 ConcurrentLog.warn('CRAWLER', `Parse failed for ${task.url}: ${e.message}`);
                 db.prepare(`UPDATE crawl_queue SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?`).run(e.message, Date.now(), task.id);
+                db.prepare(`UPDATE crawls SET last_activity_at = ?, current_url = ? WHERE id = ?`).run(Date.now(), task.url, crawl.id);
                 continue;
             }
             db.prepare(`UPDATE crawl_queue SET status = 'done', updated_at = ? WHERE id = ?`).run(Date.now(), task.id);
@@ -174,6 +297,100 @@ export class CrawlManager extends EventEmitter {
         const status = remaining === 0 ? 'finished' : 'running';
         db.prepare(`UPDATE crawls SET status = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?`).run(status, Date.now(), crawlId);
         return status;
+    }
+
+    // Bump the parent crawl's heartbeat. Called by _worker() before
+    // fetching (so the UI can show "in flight") and after every
+    // outcome (success / retry / fail / parse-error). Without this,
+    // a crawl that hits a string of failures would look stalled even
+    // though it's actively making decisions.
+    _bumpHeartbeat(crawlId, url) {
+        try {
+            getDB().prepare(`UPDATE crawls SET last_activity_at = ?, current_url = ? WHERE id = ?`)
+                .run(Date.now(), url || null, crawlId);
+        } catch (_) { /* ignore — column may not exist on very old DBs */ }
+    }
+
+    // Reset any queue rows still marked `fetching` back to
+    // `pending`. Used at crawl startup so a previous-process crash
+    // doesn't permanently orphan those rows. Bumps `attempts` so the
+    // retry counter reflects "had to be recovered once".
+    _recoverOrphans(crawlId) {
+        const db = getDB();
+        // Only target rows with no fresh `started_at` OR rows whose
+        // started_at predates the previous boot. Conservative: if
+        // `started_at` is NULL we treat the row as orphaned.
+        const cutoff = Date.now() - 60000; // anything older than 1m with status='fetching' is suspect
+        const recovered = db.prepare(`
+            UPDATE crawl_queue
+            SET status = 'pending',
+                attempts = attempts + 1,
+                last_error = COALESCE(last_error, 'recovered_from_fetching'),
+                next_fetch_at = ?,
+                updated_at = ?
+            WHERE crawl_id = ?
+              AND status = 'fetching'
+              AND (started_at IS NULL OR started_at < ?)
+        `).run(Date.now() + 3000, Date.now(), crawlId, cutoff);
+        if (recovered.changes > 0) {
+            ConcurrentLog.warn('CRAWLER',
+                `Recovered ${recovered.changes} stale "fetching" task(s) on crawl #${crawlId}`);
+        }
+        return recovered.changes;
+    }
+
+    // 30s watchdog tick: marks idle crawls as 'stalled' and resets
+    // orphaned queue rows. Two atomic UPDATEs — we never read-then-
+    // write the same row, so we can't race with the worker.
+    _runWatchdog() {
+        if (!this.running) return;
+        try {
+            const db = getDB();
+            const now = Date.now();
+            // Stall threshold = crawler_timeout * 3 by default, so a
+            // slow (but eventually responsive) host doesn't trigger
+            // a false positive. Reads from server switch so it can
+            // be tuned per deployment.
+            const defaultTimeout = parseInt(this.sb.getConfig('crawl.timeoutMs', '30000'), 10) || 30000;
+            const stallMs = parseInt(this.sb.getConfig('crawl.stallMs', String(defaultTimeout * 3)), 10)
+                || (defaultTimeout * 3);
+
+            // 1) Crawls that look "running" but have no heartbeat.
+            //    Only act on rows that DO have a recorded heartbeat,
+            //    otherwise freshly-created crawls would be flagged
+            //    as stalled before their first fetch lands.
+            const stalledCrawls = db.prepare(`
+                UPDATE crawls
+                SET status = 'stalled',
+                    error = COALESCE(error, 'no_activity_for_' || ? || 'ms')
+                WHERE status = 'running'
+                  AND last_activity_at IS NOT NULL
+                  AND last_activity_at < ?
+            `).run(stallMs, now - stallMs);
+            if (stalledCrawls.changes > 0) {
+                ConcurrentLog.fine('CRAWLER',
+                    `Watchdog marked ${stalledCrawls.changes} crawl(s) as stalled (idle > ${stallMs}ms)`);
+            }
+
+            // 2) Stale "fetching" rows whose worker must have died.
+            const recoveredRows = db.prepare(`
+                UPDATE crawl_queue
+                SET status = 'pending',
+                    attempts = attempts + 1,
+                    last_error = COALESCE(last_error, 'stalled_recovered'),
+                    next_fetch_at = ?,
+                    updated_at = ?
+                WHERE status = 'fetching'
+                  AND started_at IS NOT NULL
+                  AND started_at < ?
+            `).run(now + 5000, now, now - stallMs);
+            if (recoveredRows.changes > 0) {
+                ConcurrentLog.fine('CRAWLER',
+                    `Watchdog reset ${recoveredRows.changes} stale fetching row(s) back to pending`);
+            }
+        } catch (e) {
+            ConcurrentLog.warn('CRAWLER', `Watchdog tick failed: ${e.message}`);
+        }
     }
 
     async _indexDocument(crawl, task, doc, fetchResult, linkCtx = null) {
@@ -295,8 +512,9 @@ export class CrawlManager extends EventEmitter {
         const id = db.prepare(`
             INSERT INTO crawls(name, base_url, depth, filter, must_match, must_not_match,
                 max_pages, max_pages_per_host, max_file_size, crawler_timeout,
-                crawl_order, crawl_type, status, created_at, updated_at, initiator)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+                crawl_order, crawl_type, status, created_at, updated_at, initiator,
+                allow_private_hosts, max_attempts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
         `).run(
             name,
             opts.baseUrl,
@@ -312,14 +530,27 @@ export class CrawlManager extends EventEmitter {
             opts.crawlType || 'url',
             Date.now(),
             Date.now(),
-            opts.initiator || 'admin'
+            opts.initiator || 'admin',
+            opts.allowPrivateHosts ? 1 : 0,
+            (Number.isFinite(opts.maxAttempts) && opts.maxAttempts > 0) ? opts.maxAttempts : 3
         ).lastInsertRowid;
-        // Insert seed URL into queue
+        // Enqueue the seed URL into the global frontier. The legacy
+        // crawl_queue row is still written so the UI can show "this
+        // crawl has 1 pending URL" — but the actual fetch is done by
+        // the FrontierWorker pool.
         const urlHash = hashUrl(opts.baseUrl);
         db.prepare(`
             INSERT INTO crawl_queue(crawl_id, url, url_hash, depth, status, discovered_at, updated_at)
             VALUES (?, ?, ?, 0, 'pending', ?, ?)
         `).run(id, opts.baseUrl, urlHash, Date.now(), Date.now());
+        // Also enqueue into the global frontier so the persistent
+        // workers pick it up. Priority is high because this is an
+        // explicit user action.
+        getFrontier().enqueue(opts.baseUrl, {
+            discoveredVia: 'manual',
+            priority: 100,
+            depth: 0
+        });
         eventLog('crawl.create', `Created crawl #${id} "${name}" url=${opts.baseUrl}`);
         return id;
     }
@@ -375,6 +606,8 @@ export class CrawlManager extends EventEmitter {
             GROUP BY date(created_at, 'unixepoch')
             ORDER BY date ASC
         `).all();
+        // Frontier stats: the global queue that actually drives crawling.
+        const frontier = getFrontier().stats();
         return {
             total,
             running,
@@ -386,6 +619,8 @@ export class CrawlManager extends EventEmitter {
             pages_crawled,
             pages_failed,
             activeWorkers: this.activeCrawls.size,
+            frontierWorkers: frontierWorkerStats(),
+            frontier,
             byStatus: { running, queued, finished, failed, paused },
             history
         };

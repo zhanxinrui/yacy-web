@@ -38,8 +38,107 @@ export function getDB() {
     _db.pragma('cache_size = -64000'); // 64MB cache
     _db.pragma('foreign_keys = ON');
     _db.exec(SCHEMA);
+    _migrate(_db);
     ConcurrentLog.config('DB', `Opened database at ${dbPath}`);
     return _db;
+}
+
+/**
+ * Lightweight in-place migrations that ALTER tables to add columns which
+ * may have been added to SCHEMA after the database file was first
+ * created. Safe to run repeatedly: each step checks for column existence
+ * via PRAGMA before issuing the ALTER TABLE.
+ */
+function _migrate(db) {
+    const columns = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
+    if (!columns('peers').includes('fail_count')) {
+        try {
+            db.exec('ALTER TABLE peers ADD COLUMN fail_count INTEGER DEFAULT 0');
+        } catch (e) { /* ignore */ }
+    }
+    if (!columns('crawls').includes('allow_private_hosts')) {
+        try {
+            // LAN auto-discovery needs to crawl RFC1918 hosts; this
+            // column flips the SSRF guard off for a single crawl.
+            db.exec('ALTER TABLE crawls ADD COLUMN allow_private_hosts INTEGER DEFAULT 0');
+        } catch (e) { /* ignore */ }
+    }
+    if (!columns('crawls').includes('last_activity_at')) {
+        // Heartbeat timestamp — bumped by the worker every time it
+        // finishes a fetch (success or failure). Watchdog compares
+        // this to now() to decide whether a "running" crawl is
+        // actually making progress or has silently stalled.
+        try {
+            db.exec('ALTER TABLE crawls ADD COLUMN last_activity_at INTEGER');
+        } catch (e) { /* ignore */ }
+    }
+    if (!columns('crawls').includes('current_url')) {
+        // URL currently being fetched by the worker. Surfaced in the
+        // UI so the user can tell "stuck on this slow host" vs
+        // "stuck on a hard error".
+        try {
+            db.exec('ALTER TABLE crawls ADD COLUMN current_url TEXT');
+        } catch (e) { /* ignore */ }
+    }
+    if (!columns('crawls').includes('max_attempts')) {
+        // Per-crawl override of how many times a single URL should be
+        // retried before being marked failed. Defaults to 3 in
+        // CrawlSwitchboard.createCrawl.
+        try {
+            db.exec('ALTER TABLE crawls ADD COLUMN max_attempts INTEGER DEFAULT 3');
+        } catch (e) { /* ignore */ }
+    }
+    if (!columns('crawl_queue').includes('started_at')) {
+        // When the worker set status='fetching'. Watchdog uses this to
+        // tell "actually in-flight" apart from "stuck since the last
+        // crash" (which leaves status='fetching' forever).
+        try {
+            db.exec('ALTER TABLE crawl_queue ADD COLUMN started_at INTEGER');
+        } catch (e) { /* ignore */ }
+    }
+}
+
+// Search-query popularity log. Each row records one user search: the
+// normalised (lowercased, trimmed) query string, how many times we've
+// seen it, and when we last saw it. Used by /api/search/trending to
+// surface "what other people are searching for right now".
+export function recordSearchQuery(query) {
+    if (!query) return;
+    const q = String(query).toLowerCase().trim();
+    if (q.length < 2 || q.length > 200) return;
+    const db = getDB();
+    // Upsert: increment count if the query exists.
+    const existing = db.prepare('SELECT id, count FROM search_queries WHERE query = ?').get(q);
+    const now = Date.now();
+    if (existing) {
+        db.prepare('UPDATE search_queries SET count = count + 1, last_at = ? WHERE id = ?')
+            .run(now, existing.id);
+    } else {
+        db.prepare('INSERT INTO search_queries (query, count, first_at, last_at) VALUES (?, 1, ?, ?)')
+            .run(q, now, now);
+    }
+    // Opportunistic prune: cap at 5000 rows so this stays cheap on
+    // long-running instances. We drop the oldest by `last_at` until
+    // we're under the cap.
+    const total = db.prepare('SELECT COUNT(*) AS n FROM search_queries').get().n;
+    if (total > 5000) {
+        const toDrop = total - 5000;
+        db.prepare(`DELETE FROM search_queries WHERE id IN (
+            SELECT id FROM search_queries ORDER BY last_at ASC LIMIT ?
+        )`).run(toDrop);
+    }
+}
+
+export function topSearchQueries({ limit = 10, windowMs = 24 * 3600 * 1000 } = {}) {
+    const db = getDB();
+    const since = Date.now() - windowMs;
+    return db.prepare(`
+        SELECT query, count, last_at
+        FROM search_queries
+        WHERE last_at > ?
+        ORDER BY count DESC, last_at DESC
+        LIMIT ?
+    `).all(since, Math.max(1, Math.min(20, limit)));
 }
 
 export function closeDB() {
@@ -168,7 +267,11 @@ CREATE TABLE IF NOT EXISTS crawls (
     profile_hash TEXT,
     raw_profile TEXT,
     initiator TEXT DEFAULT 'admin',
-    error TEXT
+    error TEXT,
+    allow_private_hosts INTEGER DEFAULT 0,
+    last_activity_at INTEGER,
+    current_url TEXT,
+    max_attempts INTEGER DEFAULT 3
 );
 CREATE INDEX IF NOT EXISTS idx_crawls_status ON crawls(status);
 
@@ -184,7 +287,8 @@ CREATE TABLE IF NOT EXISTS crawl_queue (
     last_error TEXT,
     next_fetch_at INTEGER,
     discovered_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_queue_crawl ON crawl_queue(crawl_id);
 CREATE INDEX IF NOT EXISTS idx_queue_status ON crawl_queue(status);
@@ -225,6 +329,7 @@ CREATE TABLE IF NOT EXISTS peers (
     public_ip TEXT,
     last_seen INTEGER,
     last_ping INTEGER,
+    fail_count INTEGER DEFAULT 0,
     peer_json TEXT,
     flags INTEGER DEFAULT 0
 );
@@ -324,6 +429,18 @@ CREATE TABLE IF NOT EXISTS surrogate_seeds (
     raw TEXT
 );
 
+-- Popular search queries, used to power the "Trending" suggestions.
+-- Capped at 5000 rows (see recordSearchQuery); oldest pruned first.
+CREATE TABLE IF NOT EXISTS search_queries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    query TEXT UNIQUE NOT NULL,
+    count INTEGER DEFAULT 1,
+    first_at INTEGER NOT NULL,
+    last_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_queries_last_at ON search_queries(last_at);
+CREATE INDEX IF NOT EXISTS idx_search_queries_count ON search_queries(count);
+
 CREATE TABLE IF NOT EXISTS index_segments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     segment_name TEXT UNIQUE NOT NULL,
@@ -332,6 +449,80 @@ CREATE TABLE IF NOT EXISTS index_segments (
     doc_count INTEGER DEFAULT 0,
     size_bytes INTEGER DEFAULT 0
 );
+
+-- ============================================================
+-- Frontier: global URL scheduling queue (Mercator / Googlebot style)
+-- ============================================================
+-- Replaces the per-crawl crawl_queue semantics with a single global
+-- queue. Every discovery source (LAN scan, sitemap, link harvest,
+-- JS extraction, manual submit) feeds into this table; the
+-- FrontierWorker pool pulls from it ordered by priority + politeness.
+CREATE TABLE IF NOT EXISTS frontier (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL,
+    url_hash TEXT NOT NULL,
+    host TEXT NOT NULL,
+    scheme TEXT,
+    port INTEGER,
+    depth INTEGER DEFAULT 0,
+    priority REAL DEFAULT 0,
+    state TEXT DEFAULT 'pending',           -- pending | fetching | done | failed | skipped
+    discovered_via TEXT,                    -- lan-scan | sitemap | link | feed | js-link | dir-bust | vhost | recrawl | manual | api
+    referrer TEXT,
+    discovered_at INTEGER NOT NULL,
+    next_fetch_at INTEGER,                  -- NULL = immediately eligible
+    last_fetched_at INTEGER,
+    fetch_count INTEGER DEFAULT 0,
+    fail_count INTEGER DEFAULT 0,
+    last_error TEXT,
+    last_status INTEGER,
+    content_hash TEXT,                      -- sha1 of body, for change detection
+    change_rate REAL DEFAULT 0,             -- EMA 0..1: 0=never changes, 1=changes every fetch
+    updated_at INTEGER NOT NULL,
+    UNIQUE(url_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_frontier_host_state ON frontier(host, state, next_fetch_at);
+CREATE INDEX IF NOT EXISTS idx_frontier_next_fetch ON frontier(state, next_fetch_at, priority DESC);
+CREATE INDEX IF NOT EXISTS idx_frontier_url_hash ON frontier(url_hash);
+CREATE INDEX IF NOT EXISTS idx_frontier_discovered_via ON frontier(discovered_via);
+CREATE INDEX IF NOT EXISTS idx_frontier_state ON frontier(state, priority DESC);
+
+-- ============================================================
+-- LAN segments: auto-discovered network ranges to scan periodically
+-- ============================================================
+CREATE TABLE IF NOT EXISTS lan_segments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prefix TEXT NOT NULL,                   -- "192.168.1" / "10.0" / "172.16.5"
+    cidr INTEGER NOT NULL,                  -- 8..32
+    source TEXT,                            -- interface | gateway | arp | route | manual | neighbor
+    enabled INTEGER DEFAULT 1,
+    last_scanned_at INTEGER,
+    scan_interval_ms INTEGER DEFAULT 3600000,
+    host_count INTEGER DEFAULT 0,
+    notes TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(prefix, cidr)
+);
+CREATE INDEX IF NOT EXISTS idx_lan_segments_next_scan ON lan_segments(enabled, last_scanned_at);
+
+-- ============================================================
+-- LAN hosts: every live HTTP/HTTPS service we've ever seen
+-- ============================================================
+CREATE TABLE IF NOT EXISTS lan_hosts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    scheme TEXT,
+    title TEXT,
+    server TEXT,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    last_status INTEGER,
+    latency_ms INTEGER,
+    UNIQUE(ip, port)
+);
+CREATE INDEX IF NOT EXISTS idx_lan_hosts_last_seen ON lan_hosts(last_seen);
 `;
 
 // ---- Common counter helpers ----

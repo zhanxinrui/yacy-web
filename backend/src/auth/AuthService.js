@@ -160,6 +160,54 @@ export class AuthService {
         db.prepare('DELETE FROM accounts WHERE username = ?').run(username);
     }
 
+    /**
+     * Change a password. Two modes:
+     *   - self-service: provide the account's current password for verification
+     *     (caller must already be authenticated as that user).
+     *   - admin reset: pass actorRole='admin' and the target username to bypass
+     *     the old-password check.
+     * Returns true on success, throws on failure.
+     */
+    changePassword({ username, currentPassword = null, newPassword, actorRole = null }) {
+        if (!username || !newPassword) throw new Error('username and newPassword required');
+        if (String(newPassword).length < 4) throw new Error('password too short (min 4 chars)');
+        const db = getDB();
+        const row = db.prepare('SELECT id, username, password, password_md5 FROM accounts WHERE username = ?').get(username);
+        if (!row) throw new Error('account not found');
+
+        const isAdminReset = actorRole === 'admin';
+        if (!isAdminReset) {
+            // Self-service: must verify the old password.
+            if (!currentPassword) throw new Error('currentPassword required');
+            const providedMd5 = md5(currentPassword);
+            const ok = row.password === currentPassword || row.password_md5 === providedMd5;
+            if (!ok) throw new Error('current password incorrect');
+        }
+
+        const newMd5 = md5(newPassword);
+        db.prepare('UPDATE accounts SET password = ?, password_md5 = ?, updated_at = ? WHERE id = ?')
+            .run(newPassword, newMd5, Date.now(), row.id);
+        ConcurrentLog.info('AUTH', `Password changed for ${username} (${isAdminReset ? 'admin reset' : 'self'})`);
+        return true;
+    }
+
+    updateAccount(username, opts) {
+        // Generic updater used by the admin endpoint for role/enabled tweaks.
+        // Password changes go through changePassword so the audit log is correct.
+        const db = getDB();
+        const row = db.prepare('SELECT id FROM accounts WHERE username = ?').get(username);
+        if (!row) throw new Error('account not found');
+        const fields = [];
+        const values = [];
+        if (opts.role !== undefined) { fields.push('role = ?'); values.push(opts.role); }
+        if (opts.enabled !== undefined) { fields.push('enabled = ?'); values.push(opts.enabled ? 1 : 0); }
+        if (opts.properties !== undefined) { fields.push('properties = ?'); values.push(JSON.stringify(opts.properties)); }
+        if (!fields.length) return;
+        fields.push('updated_at = ?'); values.push(Date.now());
+        values.push(row.id);
+        db.prepare(`UPDATE accounts SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+    }
+
     createSession(username, ip, userAgent) {
         const db = getDB();
         const sessionId = crypto.randomBytes(20).toString('hex');

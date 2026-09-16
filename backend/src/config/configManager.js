@@ -83,8 +83,22 @@ export const SB = Object.freeze({
 export class ConfigManager {
     constructor(dataHome, appHome) {
         this.appHome = appHome || BACKEND_ROOT;
-        this.dataHome = dataHome || path.join(BACKEND_ROOT, 'data', 'DATA');
-        this.logsHome = path.join(BACKEND_ROOT, 'data', 'LOGS');
+        // dataHome passed explicitly (e.g. by Electron's main process) means
+        // "store everything under this directory". When that happens, the
+        // defaults file's `data.dir = ./data/DATA` would otherwise be resolved
+        // relative to BACKEND_ROOT (i.e. *inside the install dir*), which is
+        // exactly the bug that wiped the index on every reinstall. Capture
+        // the intent here so _loadConfig() can override the defaults.
+        this._dataHomeExplicit = dataHome !== undefined && dataHome !== null && dataHome !== '';
+        this.dataHome = this._dataHomeExplicit
+            ? dataHome
+            : path.join(BACKEND_ROOT, 'data', 'DATA');
+        // Keep logsHome as a sibling of dataHome, not buried under BACKEND_ROOT.
+        // The default yacy.conf has `logs.dir = ./data/LOGS` which we resolve
+        // below; this fallback is only hit if that resolution fails.
+        this.logsHome = this._dataHomeExplicit
+            ? path.join(path.dirname(this.dataHome), 'LOGS')
+            : path.join(BACKEND_ROOT, 'data', 'LOGS');
         this._config = new Map();
         this._defaults = new Map();
         this._dirty = false;
@@ -132,13 +146,33 @@ export class ConfigManager {
                 }
             }
         }
-        // Resolve data.dir/logs.dir relative to backend root if they are relative
+        // Resolve data.dir/logs.dir relative to the appropriate base.
+        //
+        // Default base is BACKEND_ROOT, which is correct for dev mode and for
+        // any setup that explicitly opts into keeping the data tree under the
+        // backend install directory.
+        //
+        // When the caller passed `dataHome` explicitly (Electron production
+        // boots), the persisted config file may still carry a `./data/DATA`
+        // style relative path that resolved to BACKEND_ROOT before the fix.
+        // Re-anchoring to dataHome makes the next save() roundtrip idempotent
+        // and, more importantly, stops the index from being written inside
+        // the install dir (which the NSIS reinstall / uninstall would wipe).
+        const baseDir = this._dataHomeExplicit ? this.dataHome : BACKEND_ROOT;
         const resolveDir = (val) => {
             if (!val) return val;
-            return path.isAbsolute(val) ? val : path.resolve(BACKEND_ROOT, val);
+            return path.isAbsolute(val) ? val : path.resolve(baseDir, val);
         };
         this._config.set('data.dir', resolveDir(this._config.get('data.dir')));
         this._config.set('logs.dir', resolveDir(this._config.get('logs.dir')));
+        // Override the defaults with our explicit dataHome / logsHome when
+        // the caller asked for them. This is the load-bearing line: even if
+        // someone ships a yacy.conf that points elsewhere, we honour the
+        // contract set in the constructor.
+        if (this._dataHomeExplicit) {
+            this._config.set('data.dir', this.dataHome);
+            this._config.set('logs.dir', this.logsHome);
+        }
     }
 
     save() {

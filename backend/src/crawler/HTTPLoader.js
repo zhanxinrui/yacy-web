@@ -85,8 +85,9 @@ export async function fetchURL(url, options = {}) {
         maxBytes = 32 * 1024 * 1024,
         headers = {},
         skipRobots = false,
-        userAgent = 'YaCy/2.0 (Node; https://yacy.net)',
+        userAgent = 'YaCy-Node/2.0 (+https://yacy.net) LAN-aware',
         allowLocalhost = false,
+        allowPrivateHosts = false,
         fetchDelay = 1000,
         requestId = null
     } = options;
@@ -97,8 +98,10 @@ export async function fetchURL(url, options = {}) {
         return { error: 'localhost_blocked', url, status: 0 };
     }
 
-    // Check blacklist (basic SSRF protection)
-    if (isPrivateHost(host) && !allowLocalhost) {
+    // Check blacklist (basic SSRF protection). `allowPrivateHosts` is
+    // the explicit override the LAN auto-discovery flow uses to drop
+    // the RFC1918 barrier for a single crawl.
+    if (isPrivateHost(host) && !allowLocalhost && !allowPrivateHosts) {
         return { error: 'private_host_blocked', url, status: 0 };
     }
 
@@ -178,3 +181,8 @@ function isPrivateHost(host) {
     if (m && parseInt(m[1], 10) >= 16 && parseInt(m[1], 10) <= 31) return true;
     return false;
 }
+
+// Exported so ServiceProbe / DirectoryBuster / the autodiscovery
+// endpoint can apply the same SSRF guard at the discovery layer (and
+// not rely on axios to enforce it for us).
+export { isPrivateHost };

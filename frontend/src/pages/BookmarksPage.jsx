@@ -10,10 +10,12 @@ import {
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { bookmarksApi } from '../services/api.js';
+import { useTranslation } from '../hooks/useTranslation.js';
 
 const { Title, Text, Paragraph } = Typography;
 
 export default function BookmarksPage() {
+    const { t } = useTranslation();
     const [form] = Form.useForm();
     const [bookmarks, setBookmarks] = useState([]);
     const [loading, setLoading] = useState(false);
@@ -25,7 +27,7 @@ export default function BookmarksPage() {
             const res = await bookmarksApi.list();
             setBookmarks(res.data.bookmarks || []);
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('bookmarksPage.failed') + ': ' + e.message);
         }
         setLoading(false);
     };
@@ -39,24 +41,24 @@ export default function BookmarksPage() {
             await bookmarksApi.add({
                 url: values.url,
                 title: values.title,
-                tags: values.tags ? values.tags.split(',').map((t) => t.trim()) : [],
+                tags: values.tags ? values.tags.split(',').map((tag) => tag.trim()) : [],
                 description: values.description
             });
-            message.success('Bookmark added');
+            message.success(t('bookmarksPage.addSuccess'));
             form.resetFields();
             load();
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('bookmarksPage.failed') + ': ' + e.message);
         }
     };
 
     const onRemove = async (url) => {
         try {
             await bookmarksApi.remove(url);
-            message.success('Bookmark removed');
+            message.success(t('bookmarksPage.deleteSuccess'));
             load();
         } catch (e) {
-            message.error('Failed: ' + e.message);
+            message.error(t('bookmarksPage.deleteFailed') + ': ' + e.message);
         }
     };
 
@@ -64,23 +66,23 @@ export default function BookmarksPage() {
         ? bookmarks.filter((b) =>
             (b.title || '').toLowerCase().includes(search.toLowerCase()) ||
             (b.url || '').toLowerCase().includes(search.toLowerCase()) ||
-            (b.tags || []).some((t) => t.toLowerCase().includes(search.toLowerCase()))
+            (b.tags || []).some((tag) => tag.toLowerCase().includes(search.toLowerCase()))
           )
         : bookmarks;
 
     const columns = [
         {
-            title: 'Title',
+            title: t('bookmarksPage.columnTitle'),
             dataIndex: 'title',
             key: 'title',
-            render: (t, r) => (
+            render: (title, r) => (
                 <a href={r.url} target="_blank" rel="noreferrer">
-                    {t || r.url}
+                    {title || r.url}
                 </a>
             )
         },
         {
-            title: 'URL',
+            title: t('bookmarksPage.columnUrl'),
             dataIndex: 'url',
             key: 'url',
             ellipsis: true,
@@ -91,29 +93,29 @@ export default function BookmarksPage() {
             )
         },
         {
-            title: 'Tags',
+            title: t('bookmarksPage.columnTags'),
             dataIndex: 'tags',
             key: 'tags',
             render: (tags) => (
                 <>
-                    {(tags || []).map((t) => (
-                        <Tag key={t} color="blue">{t}</Tag>
+                    {(tags || []).map((tag) => (
+                        <Tag key={tag} color="blue">{tag}</Tag>
                     ))}
                 </>
             )
         },
         {
-            title: 'Added',
+            title: t('bookmarksPage.columnAdded'),
             dataIndex: 'createdAt',
             key: 'createdAt',
-            render: (t) => t ? dayjs(t).format('YYYY-MM-DD') : '-'
+            render: (createdAt) => createdAt ? dayjs(createdAt).format('YYYY-MM-DD') : '-'
         },
         {
-            title: 'Actions',
+            title: t('bookmarksPage.columnActions'),
             key: 'actions',
             width: 80,
             render: (_, r) => (
-                <Popconfirm title="Delete bookmark?" onConfirm={() => onRemove(r.url)}>
+                <Popconfirm title={t('bookmarksPage.deleteConfirm')} onConfirm={() => onRemove(r.url)}>
                     <Button danger size="small" icon={<DeleteOutlined />} />
                 </Popconfirm>
             )
@@ -124,32 +126,32 @@ export default function BookmarksPage() {
         <div>
             <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16 }}>
                 <Title level={2} style={{ margin: 0 }}>
-                    <BookOutlined /> Bookmarks
+                    <BookOutlined /> {t('bookmarksPage.title')}
                 </Title>
                 <div style={{ flex: 1 }} />
                 <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>
-                    Refresh
+                    {t('common.refresh')}
                 </Button>
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 16 }}>
-                <Card title={<><PlusOutlined /> Add bookmark</>}>
+                <Card title={<><PlusOutlined /> {t('bookmarksPage.addBookmark')}</>}>
                     <Form form={form} layout="vertical" onFinish={onAdd}>
-                        <Form.Item name="url" label="URL" rules={[{ required: true, type: 'url' }]}>
-                            <Input prefix={<LinkOutlined />} placeholder="https://..." />
+                        <Form.Item name="url" label={t('bookmarksPage.bookmarkUrl')} rules={[{ required: true, type: 'url' }]}>
+                            <Input prefix={<LinkOutlined />} placeholder={t('bookmarksPage.urlPlaceholder')} />
                         </Form.Item>
-                        <Form.Item name="title" label="Title">
-                            <Input prefix={<StarOutlined />} placeholder="Title" />
+                        <Form.Item name="title" label={t('bookmarksPage.bookmarkTitle')}>
+                            <Input prefix={<StarOutlined />} placeholder={t('bookmarksPage.titlePlaceholder')} />
                         </Form.Item>
-                        <Form.Item name="tags" label="Tags (comma-separated)">
-                            <Input placeholder="search, docs, ai" />
+                        <Form.Item name="tags" label={t('bookmarksPage.tagsHint')}>
+                            <Input placeholder={t('bookmarksPage.tagsPlaceholder')} />
                         </Form.Item>
-                        <Form.Item name="description" label="Description">
+                        <Form.Item name="description" label={t('bookmarksPage.description')}>
                             <Input.TextArea rows={3} />
                         </Form.Item>
                         <Form.Item>
                             <Button type="primary" htmlType="submit" icon={<PlusOutlined />} block>
-                                Add bookmark
+                                {t('bookmarksPage.addBookmark')}
                             </Button>
                         </Form.Item>
                     </Form>
@@ -158,10 +160,10 @@ export default function BookmarksPage() {
                 <Card
                     title={
                         <Space>
-                            <span>My bookmarks ({bookmarks.length})</span>
+                            <span>{t('bookmarksPage.myBookmarks')} ({bookmarks.length})</span>
                             <Input
                                 size="small"
-                                placeholder="Filter..."
+                                placeholder={t('bookmarksPage.filterPlaceholder')}
                                 value={search}
                                 onChange={(e) => setSearch(e.target.value)}
                                 prefix={<SearchOutlined />}
@@ -179,7 +181,7 @@ export default function BookmarksPage() {
                         size="small"
                         pagination={{ pageSize: 10 }}
                         locale={{
-                            emptyText: <Empty description="No bookmarks yet" />
+                            emptyText: <Empty description={t('bookmarksPage.noBookmarks')} />
                         }}
                     />
                 </Card>

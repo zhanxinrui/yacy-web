@@ -63,9 +63,12 @@ export default function HomePage() {
     };
 
     const totalUrls = indexStats?.urls?.total || 0;
-    const totalWords = indexStats?.index?.totalWords || 0;
-    const peerCount = peers?.peers?.length || 0;
-    const activeCrawls = crawlStats?.byStatus?.running || 0;
+    const totalWords = indexStats?.index?.words ?? indexStats?.index?.totalWords ?? 0;
+    const totalRwi = indexStats?.index?.rwi || 0;
+    const totalCitations = indexStats?.index?.citations || indexStats?.urls?.citations || 0;
+    const peerCount = peers?.stats?.total ?? peers?.total ?? peers?.peers?.length ?? 0;
+    const activeCrawls = crawlStats?.byStatus?.running ?? crawlStats?.running ?? 0;
+    const finishedCrawls = crawlStats?.byStatus?.finished ?? crawlStats?.finished ?? 0;
 
     return (
         <div>

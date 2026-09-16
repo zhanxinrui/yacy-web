@@ -4,6 +4,9 @@
   "description": "YaCy Search Server - Node.js Edition (Express + Vite + React)",
   "type": "module",
   "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
@@ -36,7 +39,6 @@
     "pino": "^9.4.0",
     "pino-pretty": "^11.2.2",
     "robots-parser": "^3.0.1",
-    "sanitize-html": "^2.13.0",
     "sax": "^1.4.1",
     "tldts": "^6.1.34",
     "ws": "^8.18.0"

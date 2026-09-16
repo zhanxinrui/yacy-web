@@ -2,7 +2,11 @@
   "name": "yacy-web",
   "version": "2.0.0",
   "description": "YaCy Search Server - Node.js Edition (P2P decentralized search engine)",
+  "main": "electron/main.js",
   "type": "module",
+  "exports": {
+    ".": "./electron/main.js"
+  },
   "scripts": {
     "install:all": "npm install --prefix backend && npm install --prefix frontend",
     "dev:backend": "npm run dev --prefix backend",
@@ -10,10 +14,27 @@
     "build:frontend": "npm run build --prefix frontend",
     "start": "npm start --prefix backend",
     "start:prod": "npm run build:frontend && npm start --prefix backend",
-    "setup": "npm run install:all"
+    "setup": "npm run install:all",
+    "electron:dev": "concurrently -k -n backend,frontend,electron -c blue,magenta,green \"npm:dev:backend\" \"npm:dev:frontend\" \"wait-on http://127.0.0.1:8091/api/health http://127.0.0.1:5180/ && electron .\"",
+    "electron:dev:embed": "cross-env YACY_EMBED=1 electron .",
+    "electron:build:mac": "npm run build:frontend && node scripts/build-mac-native.js && electron-builder --mac",
+    "electron:build:win": "npm run build:frontend && node scripts/build-windows-native.js && electron-builder --win nsis --x64",
+    "electron:build:linux": "npm run build:frontend && electron-builder --linux AppImage",
+    "rebuild:native": "node scripts/rebuild-native.js",
+    "build:mac-native": "node scripts/build-mac-native.js",
+    "build:windows-native": "node scripts/build-windows-native.js",
+    "icon:gen": "python3 scripts/gen-icon.py"
   },
   "license": "GPL-2.0-or-later",
   "engines": {
     "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "electron": "^32.2.5",
+    "electron-builder": "^25.1.8",
+    "@electron/rebuild": "^3.7.1",
+    "concurrently": "^9.0.1",
+    "cross-env": "^7.0.3",
+    "wait-on": "^8.0.1"
   }
 }

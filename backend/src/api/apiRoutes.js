@@ -1,23 +1,47 @@
 // src/api/apiRoutes.js
 // REST API routes for everything.
+import path from 'path';
+import fs from 'fs';
 import { getSwitchboard } from '../core/Switchboard.js';
 import { getSearchEngine } from '../search/SearchEngine.js';
 import { getCrawlManager } from '../crawler/CrawlSwitchboard.js';
 import { getAuth } from '../auth/AuthService.js';
 import { getPeerManager } from '../peer/PeerManager.js';
+import { remoteSearch as remoteP2PSearch, mergeResults, remoteSearchCacheStats, clearRemoteSearchCache } from '../peer/RemoteSearch.js';
+import { publicSearch, PUBLIC_SOURCES, publicSearchCacheStats, clearPublicSearchCache } from '../peer/PublicSearch.js';
 import { getSolrAPI } from '../solr/solrApi.js';
 import { getMCPServer } from '../mcp/mcpServer.js';
 import { TOOLS as MCP_TOOLS } from '../mcp/mcpServer.js';
 import { getServerSwitch } from '../core/serverSwitch.js';
-import { urlStats, listUrls, deleteUrl, getUrl } from '../db/urlStore.js';
+import { urlStats, listUrls, deleteUrl, getUrl, findDuplicateGroups, mergeDuplicates, dedupAll, hashUrl } from '../db/urlStore.js';
 import { indexStats, clearAllIndex } from '../db/wordIndex.js';
-import { buildPrompt, answerWithRAG, buildRAGContext } from '../ai/llmTools.js';
+import { buildPrompt, answerWithRAG, buildRAGContext, getLLMConfig, listLLMModels } from '../ai/llmTools.js';
 import { listMessages, messageStats, createMessage } from '../data/MessageBoard.js';
 import { stats as blStats, listEntries as blList, addEntry as blAdd, removeEntry as blRemove } from '../data/Blacklist.js';
 import { addBookmark, removeBookmark, clearBookmarks, listBookmarks, searchBookmarks } from '../data/BookmarksDB.js';
-import { listCounters, getEventLog, eventLog, getDB } from '../db/database.js';
+import { listCounters, getEventLog, eventLog, getDB, recordSearchQuery, topSearchQueries } from '../db/database.js';
 import { proxyURL } from '../proxy/urlProxy.js';
 import { escapeXml } from '../servlets/servletsIndex.js';
+import { getConfig } from '../config/configManager.js';
+
+// Snapshot of the most recent P2P distributed search. The NetworkPage
+// polls `/api/search/p2p/status` to render the "live search across the
+// network" indicator without firing its own remote search.
+let _lastP2PSearch = {
+    query: '',
+    limit: 10,
+    offset: 0,
+    total: 0,
+    remoteHits: 0,
+    peersQueried: 0,
+    peersOk: 0,
+    peerStats: [],
+    durationMs: 0,
+    timedOut: false,
+    disabled: false,
+    lastError: null,
+    updatedAt: 0
+};
 
 export function setupApiRoutes(app) {
     const sb = getServerSwitch();
@@ -47,8 +71,81 @@ export function setupApiRoutes(app) {
         res.json({ pong: Date.now() });
     });
 
+    // ---- System: where the user's data actually lives ----
+    // The whole point of this endpoint is to answer "where is my data
+    // and will reinstalling wipe it?". Returns the absolute path,
+    // whether the sqlite db was found there, and the on-disk size of
+    // the most important subdirs (INDEX/SETTINGS/HTCACHE).
+    app.get('/api/system/data-info', (req, res) => {
+        let dataDir;
+        try { dataDir = getConfig().dataDir; } catch (_) { dataDir = sb.getConfig('app.dataDir'); }
+        const dbPath = path.join(dataDir, 'INDEX', 'yacy-index.db');
+        const confPath = path.join(dataDir, 'SETTINGS', 'yacy.conf');
+        const dbExists = fs.existsSync(dbPath);
+        const confExists = fs.existsSync(confPath);
+        let dbBytes = 0;
+        try { dbBytes = fs.statSync(dbPath).size; } catch (_) { /* ignore */ }
+        const dirSize = (dir) => {
+            let total = 0;
+            let count = 0;
+            const walk = (p) => {
+                try {
+                    for (const entry of fs.readdirSync(p, { withFileTypes: true })) {
+                        if (entry.isDirectory()) walk(path.join(p, entry.name));
+                        else { total += entry.size || 0; count++; }
+                    }
+                } catch (_) { /* ignore */ }
+            };
+            walk(path.join(dataDir, dir));
+            return { bytes: total, files: count };
+        };
+        res.json({
+            dataDir,
+            dbExists,
+            confExists,
+            dbBytes,
+            dbPath,
+            confPath,
+            indexSize: dirSize('INDEX'),
+            htCacheSize: dirSize('HTCACHE'),
+            settingsSize: dirSize('SETTINGS'),
+            // If the data dir is inside an Electron userData path,
+            // explain why — that's the contract that keeps it safe
+            // across reinstalls.
+            insideUserData: /YaCy Node[/\\]?DATA$/i.test(dataDir)
+        });
+    });
+
+    // ---- System: create a snapshot of the data dir ----
+    // Copies INDEX/SETTINGS into DATA/BACKUP/<timestamp> so the user
+    // can paste it back if anything goes wrong after an upgrade.
+    app.post('/api/system/backup', (req, res) => {
+        let dataDir;
+        try { dataDir = getConfig().dataDir; } catch (_) { dataDir = sb.getConfig('app.dataDir'); }
+        try {
+            const ts = new Date().toISOString().replace(/[:.]/g, '-');
+            const target = path.join(dataDir, 'BACKUP', ts);
+            fs.mkdirSync(target, { recursive: true });
+            const copyDir = (sub) => {
+                const src = path.join(dataDir, sub);
+                if (!fs.existsSync(src)) return null;
+                const dst = path.join(target, sub);
+                fs.cpSync(src, dst, { recursive: true });
+                return dst;
+            };
+            const copied = [];
+            for (const sub of ['INDEX', 'SETTINGS']) {
+                const p = copyDir(sub);
+                if (p) copied.push(p);
+            }
+            res.json({ success: true, path: target, copied });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
     // ---- Search ----
-    app.get('/api/search', (req, res) => {
+    app.get('/api/search', async (req, res) => {
         const query = req.query.q || req.query.query || '';
         const limit = parseInt(req.query.limit || req.query.count || '10', 10);
         const offset = parseInt(req.query.offset || '0', 10);
@@ -56,14 +153,118 @@ export function setupApiRoutes(app) {
         const language = req.query.language || null;
         const search = getSearchEngine();
         const event = search.search(query, { limit, offset, contentDom, language });
+        // Run P2P fan-out and public web search fallback in parallel so
+        // the user sees the union of both within `maxtime` ms, not the
+        // sum of all upstreams.
+        const sb = getServerSwitch();
+        const wantPublic = sb.getConfig('search.public', 'true') !== 'false';
+        // ?refresh=1 forces a cache miss on the public-source layer so
+        // the user can re-query without waiting for the LRU TTL.
+        const bypassCache = req.query.refresh === '1' || req.query.refresh === 'true';
+        // Lightweight popularity log. Skip on cache hits (we don't want to
+        // inflate the count of the same query every 60 seconds while it
+        // lives in the LRU).
+        if (!bypassCache && query && query.trim().length >= 2) {
+            // Only count "real" searches, not refresh-spam.
+            recordSearchQuery(query);
+        }
+        const p2pPromise = remoteP2PSearch(query, { limit, offset, bypassCache });
+        const publicPromise = wantPublic
+            ? publicSearch(query, { limit, bypassCache })
+            : Promise.resolve({ items: [], sources: [], totalRemote: 0, peerCount: 0, okCount: 0, durationMs: 0, disabled: true, cacheHit: false });
+        const [remote, publicRes] = await Promise.all([p2pPromise, publicPromise]);
+        // Merge order: local first, then P2P, then public. The merge
+        // function already dedupes by URL/hash so cross-source overlaps
+        // collapse cleanly.
+        const merged = mergeResults(event.results.items, remote.items, { limit });
+        const withPublic = mergeResults(merged.items, publicRes.items, { limit });
+        // Stash the last P2P search so the NetworkPage can render live
+        // counters without doing its own fan-out.
+        const peerStats = [
+            ...remote.peerStats.map(p => ({ ...p, kind: 'p2p' })),
+            ...publicRes.sources.map(p => ({ ...p, kind: 'public' }))
+        ];
+        _lastP2PSearch = {
+            query,
+            limit,
+            offset,
+            total: event.results.totalCount,
+            remoteHits: merged.remoteCount + publicRes.items.length,
+            peersQueried: remote.peerCount + publicRes.peerCount,
+            peersOk: remote.okCount + publicRes.okCount,
+            peerStats,
+            durationMs: Math.max(remote.durationMs, publicRes.durationMs),
+            timedOut: remote.timedOut,
+            disabled: remote.disabled || publicRes.disabled || false,
+            lastError: peerStats.find(p => !p.ok)?.error || null,
+            publicCacheHit: publicRes.cacheHit === true,
+            p2pCacheHit: remote.cacheHit === true,
+            updatedAt: Date.now()
+        };
         res.json({
             eventID: event.id,
             query,
-            totalResults: event.results.totalCount,
+            totalResults: event.results.totalCount + publicRes.totalRemote,
             offset,
             maximumRecords: limit,
             durationMs: event.durationMs,
-            results: event.results.items
+            results: withPublic.items,
+            local: {
+                count: merged.localCount,
+                durationMs: event.durationMs
+            },
+            p2p: {
+                peerCount: remote.peerCount,
+                okCount: remote.okCount,
+                remoteCount: merged.remoteCount,
+                totalRemote: remote.totalRemote,
+                durationMs: remote.durationMs,
+                timedOut: remote.timedOut,
+                disabled: remote.disabled || false,
+                peers: remote.peerStats,
+                cacheHit: remote.cacheHit === true
+            },
+            public: {
+                sources: publicRes.sources,
+                peerCount: publicRes.peerCount,
+                okCount: publicRes.okCount,
+                remoteCount: publicRes.items.length,
+                durationMs: publicRes.durationMs,
+                disabled: publicRes.disabled || false,
+                available: PUBLIC_SOURCES,
+                cacheHit: publicRes.cacheHit === true
+            }
+        });
+    });
+
+    // Snapshot of the most recent distributed search. Used by the
+    // NetworkPage so the user can see how many remote peers contributed to
+    // the last query (and how many are currently reachable).
+    app.get('/api/search/p2p/status', (req, res) => {
+        res.json(_lastP2PSearch);
+    });
+
+    // Cache inspector — shows in-process LRU state. Useful for verifying
+    // that repeated queries are actually being served from memory.
+    app.get('/api/search/cache', (req, res) => {
+        res.json({
+            public: publicSearchCacheStats(),
+            p2p: remoteSearchCacheStats()
+        });
+    });
+
+    // Admin endpoint: drop the public-search LRU cache. Requires auth.
+    app.post('/api/search/cache/clear', (req, res) => {
+        const auth = getAuth();
+        if (!auth.isAuthenticated(req) && !auth.isLoopback(req)) {
+            return res.status(403).json({ error: 'forbidden' });
+        }
+        clearPublicSearchCache();
+        clearRemoteSearchCache();
+        res.json({
+            success: true,
+            public: publicSearchCacheStats(),
+            p2p: remoteSearchCacheStats()
         });
     });
 
@@ -80,17 +281,68 @@ export function setupApiRoutes(app) {
         res.json({ prefix, suggestions: getSearchEngine().suggest(prefix) });
     });
 
+    // Top trending search queries (last 24h by default). Used by the
+    // empty-state landing page on the search UI to suggest "what other
+    // people are searching for right now".
+    app.get('/api/search/trending', (req, res) => {
+        const limit = parseInt(req.query.limit || '10', 10);
+        const windowHours = parseFloat(req.query.windowHours || '24');
+        const windowMs = Math.max(60 * 1000, windowHours * 3600 * 1000);
+        const rows = topSearchQueries({ limit, windowMs });
+        // If we don't have enough history yet, fall back to the most
+        // frequent words in the local index so the page never looks empty.
+        let suggestions = rows.map(r => r.query);
+        if (suggestions.length < limit) {
+            const db = getDB();
+            const needed = limit - suggestions.length;
+            const existing = new Set(suggestions.map(s => s.toLowerCase()));
+            const candidates = db.prepare(`
+                SELECT word FROM words
+                WHERE length(word) >= 4
+                ORDER BY freq DESC LIMIT 50
+            `).all();
+            for (const c of candidates) {
+                if (suggestions.length >= limit) break;
+                const w = String(c.word || '').toLowerCase();
+                if (existing.has(w)) continue;
+                suggestions.push(c.word);
+            }
+        }
+        res.json({
+            suggestions,
+            windowHours,
+            count: rows.length
+        });
+    });
+
     app.get('/api/didyoumean', (req, res) => {
         const q = req.query.q || req.query.query || '';
         res.json({ query: q, suggestions: getSearchEngine().didYouMean(q) });
     });
 
     // ---- Solr ----
-    app.get('/solr/select', (req, res) => {
-        res.json(getSolrAPI().select(req.query));
+    // When called with ?shard=<peer-hash> we know this request is from a
+    // remote peer in the YaCy network. We tag the response so the peer can
+    // correctly attribute results to us, and avoid recursive fan-out.
+    app.get('/solr/select', async (req, res) => {
+        const isRemote = !!req.query.shard;
+        if (isRemote) {
+            req.query.distrib = 'false';
+        }
+        const result = getSolrAPI().select(req.query);
+        if (isRemote) {
+            result.responseHeader.shard = getServerSwitch().getConfig('peer.hash', '') || 'anonymous';
+        }
+        res.json(result);
     });
-    app.post('/solr/select', (req, res) => {
-        res.json(getSolrAPI().select(req.body));
+    app.post('/solr/select', async (req, res) => {
+        const isRemote = !!req.body.shard;
+        if (isRemote) req.body.distrib = 'false';
+        const result = getSolrAPI().select(req.body);
+        if (isRemote) {
+            result.responseHeader.shard = getServerSwitch().getConfig('peer.hash', '') || 'anonymous';
+        }
+        res.json(result);
     });
     app.get('/solr/suggest', (req, res) => res.json(getSolrAPI().suggest(req.query.prefix || req.query.q)));
     app.get('/solr/schema', (req, res) => res.json(getSolrAPI().schema()));
@@ -112,10 +364,21 @@ export function setupApiRoutes(app) {
             counters: listCounters()
         });
     });
+    // List URLs in the index with pagination + simple search. The
+    // response shape is normalised for the React frontend so it can
+    // render columns without doing case conversions on every row.
     app.get('/api/index/urls', (req, res) => {
-        const limit = parseInt(req.query.limit || '50', 10);
-        const offset = parseInt(req.query.offset || '0', 10);
-        res.json({ urls: listUrls({ limit, offset }) });
+        const limit = Math.max(1, Math.min(parseInt(req.query.limit || '25', 10) || 25, 500));
+        const offset = Math.max(0, parseInt(req.query.offset || '0', 10) || 0);
+        const q = (req.query.q || '').toString().trim();
+        const result = listUrls({ limit, offset, q: q || null });
+        res.json({
+            urls: result.rows,
+            total: result.total,
+            limit,
+            offset,
+            q: q || null
+        });
     });
     app.get('/api/index/url/:hash', (req, res) => {
         const url = getUrl(req.params.hash);
@@ -133,22 +396,135 @@ export function setupApiRoutes(app) {
         res.json({ success: true });
     });
 
+    // ---- Dedup ----
+    // Return groups of URL rows that canonicalise to the same value
+    // (e.g. same page fetched with vs without trailing slash, or with
+    // vs without UTM tracking params). Largest groups first.
+    app.get('/api/index/duplicates', (req, res) => {
+        try {
+            const limit = Math.max(1, Math.min(parseInt(req.query.limit || '50', 10) || 50, 500));
+            const groups = findDuplicateGroups({ limit });
+            res.json({ groups, count: groups.length });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // Merge a list of url_hashes into a single canonical row.
+    // Body: { hashes: ["...", "..."] }
+    app.post('/api/index/duplicates/merge', (req, res) => {
+        try {
+            const hashes = Array.isArray(req.body?.hashes) ? req.body.hashes : [];
+            if (hashes.length < 2) {
+                return res.status(400).json({ error: 'hashes[] of length >= 2 required' });
+            }
+            const result = mergeDuplicates(hashes);
+            eventLog('index.dedup.merge', `Merged ${result.removed.length} duplicate rows`);
+            res.json({ success: true, ...result });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // Bulk dedup — scans every row, finds canonical duplicates, and
+    // merges them. Supports ?dryRun=1 to preview without writing.
+    app.post('/api/index/dedup', (req, res) => {
+        try {
+            const dryRun = req.body?.dryRun !== false && req.query.dryRun !== 'false';
+            const result = dedupAll({ dryRun });
+            if (!dryRun) {
+                eventLog('index.dedup.bulk', `Bulk-deduped ${result.merged} rows (${result.groups} groups)`);
+            }
+            res.json({ success: true, dryRun, ...result });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
     // ---- Crawl ----
+    // All crawler endpoints return rows normalised to camelCase so the
+    // React table columns don't have to convert every field by hand.
+    // The DB columns stay snake_case; the converter below is the
+    // single source of truth.
+    const normalizeCrawl = (row) => row ? {
+        id: row.id,
+        name: row.name,
+        baseUrl: row.base_url,
+        depth: row.depth,
+        maxPages: row.max_pages,
+        maxPagesPerHost: row.max_pages_per_host,
+        maxFileSize: row.max_file_size,
+        pagesCrawled: row.pages_crawled || 0,
+        pagesQueued: row.pages_queued || 0,
+        pagesFailed: row.pages_failed || 0,
+        bytesReceived: row.bytes_received || 0,
+        status: row.status,
+        startedAt: row.started_at || null,
+        finishedAt: row.finished_at || null,
+        createdAt: row.created_at || null,
+        updatedAt: row.updated_at || null,
+        initiator: row.initiator || null,
+        filter: row.filter || null,
+        mustMatch: row.must_match || null,
+        mustNotMatch: row.must_not_match || null,
+        crawlerTimeout: row.crawler_timeout || 30000,
+        crawlOrder: row.crawl_order || 'depth_first',
+        crawlType: row.crawl_type || 'url',
+        error: row.error || null,
+        // Heartbeat + visibility (added alongside the watchdog):
+        lastActivityAt: row.last_activity_at || null,
+        currentUrl: row.current_url || null,
+        maxAttempts: row.max_attempts || 3,
+        // Derived: seconds since last activity. Null until the
+        // worker has reported at least once.
+        stalledSeconds: row.last_activity_at
+            ? Math.max(0, Math.floor((Date.now() - row.last_activity_at) / 1000))
+            : null
+    } : null;
+
     app.get('/api/crawl/list', (req, res) => {
         const manager = getCrawlManager();
         const status = req.query.status || null;
-        res.json({ crawls: manager.listCrawls({ status, limit: 100 }) });
+        res.json({
+            crawls: manager.listCrawls({ status, limit: 100 }).map(normalizeCrawl)
+        });
     });
     app.get('/api/crawl', (req, res) => {
         const manager = getCrawlManager();
         const status = req.query.status || null;
-        res.json({ crawls: manager.listCrawls({ status, limit: 100 }), stats: manager.crawlStats() });
+        res.json({
+            crawls: manager.listCrawls({ status, limit: 100 }).map(normalizeCrawl),
+            stats: manager.crawlStats()
+        });
     });
     app.get('/api/crawl/stats', (req, res) => res.json(getCrawlManager().crawlStats()));
     app.get('/api/crawl/:id', (req, res) => {
         const c = getCrawlManager().getCrawl(parseInt(req.params.id, 10));
         if (!c) return res.status(404).json({ error: 'not_found' });
-        res.json(c);
+        const norm = normalizeCrawl(c);
+        // Attach queue counters + recent failure list so the UI
+        // detail modal can render the full picture with one round
+        // trip. Both queries are cheap (covered by idx_queue_crawl).
+        const db = getDB();
+        const queueCounts = db.prepare(
+            `SELECT status, COUNT(*) AS c FROM crawl_queue WHERE crawl_id = ? GROUP BY status`
+        ).all(c.id);
+        const recentFailures = db.prepare(`
+            SELECT id, url, last_error AS lastError, attempts, updated_at AS updatedAt
+            FROM crawl_queue WHERE crawl_id = ? AND status = 'failed'
+            ORDER BY updated_at DESC LIMIT 20
+        `).all(c.id);
+        // Crawl is "stalled" if its status was set that way by the
+        // watchdog OR if it claims to be running but its heartbeat
+        // is older than the stall threshold (90s by default). The
+        // duplicate check is intentional: a network/cron hiccup
+        // could miss the watchdog tick by a few seconds.
+        const stallMs = 90000;
+        const stalled = c.status === 'stalled' || (
+            c.status === 'running' && c.last_activity_at
+            && Date.now() - c.last_activity_at > stallMs
+        );
+        res.json({ ...norm, queueCounts, recentFailures, stalled });
     });
     app.post('/api/crawl/create', (req, res) => {
         const { url, depth, maxPages, maxPagesPerHost, maxFileSizeMb, filter } = req.body;
@@ -177,6 +553,587 @@ export function setupApiRoutes(app) {
     app.delete('/api/crawl/:id', (req, res) => {
         getCrawlManager().deleteCrawl(parseInt(req.params.id, 10));
         res.json({ success: true });
+    });
+
+    // Reset every failed queue row back to pending so the worker
+    // picks them up again. Used by the UI "Retry failed" button
+    // after the user fixes an upstream issue (e.g. DNS, auth) or
+    // wants to give 5xx hosts another chance.
+    app.post('/api/crawl/:id/retry-failed', (req, res) => {
+        const id = parseInt(req.params.id, 10);
+        const db = getDB();
+        // Atomically clear `next_fetch_at` so the row is immediately
+        // visible to the worker's pick query (which filters on
+        // `next_fetch_at <= ?`).
+        const reset = db.prepare(`
+            UPDATE crawl_queue SET status = 'pending',
+                last_error = NULL, next_fetch_at = NULL, updated_at = ?
+            WHERE crawl_id = ? AND status = 'failed'
+        `).run(Date.now(), id);
+        // If the parent crawl was marked 'stalled' by the watchdog,
+        // bump it back to 'running' so _runTick() picks it up again.
+        if (reset.changes > 0) {
+            db.prepare(`UPDATE crawls SET status = 'running', error = NULL, updated_at = ? WHERE id = ?`)
+                .run(Date.now(), id);
+        }
+        eventLog('crawl.retry-failed', `Crawl #${id}: re-queued ${reset.changes} failed URLs`);
+        res.json({ success: true, reset: reset.changes });
+    });
+
+    // Lift a crawl out of the 'stalled' state. Useful when the
+    // watchdog tripped on a temporarily slow host but the user
+    // wants the worker to keep going. Unlike retry-failed this
+    // does NOT re-queue anything; it only resets the status bit.
+    app.post('/api/crawl/:id/resume-stuck', (req, res) => {
+        const id = parseInt(req.params.id, 10);
+        const db = getDB();
+        const row = db.prepare(`SELECT status FROM crawls WHERE id = ?`).get(id);
+        if (!row) return res.status(404).json({ error: 'not_found' });
+        db.prepare(`UPDATE crawls SET status = 'running', error = NULL, updated_at = ? WHERE id = ?`)
+            .run(Date.now(), id);
+        eventLog('crawl.resume-stuck', `Crawl #${id} resumed from stuck`);
+        res.json({ success: true });
+    });
+
+    // Paginated queue inspector. Default returns everything the UI
+    // needs to render the "recent failures" / "in flight" panes
+    // inside the crawl detail modal. Pass `?status=failed` to
+    // filter.
+    app.get('/api/crawl/:id/queue', (req, res) => {
+        const id = parseInt(req.params.id, 10);
+        const status = req.query.status || null;
+        const limit = Math.max(1, Math.min(parseInt(req.query.limit || '50', 10) || 50, 500));
+        const offset = Math.max(0, parseInt(req.query.offset || '0', 10) || 0);
+        const db = getDB();
+        const where = status
+            ? `crawl_id = ? AND status = ?`
+            : `crawl_id = ?`;
+        const rows = db.prepare(`
+            SELECT id, url, status, depth, attempts,
+                last_error AS lastError, started_at AS startedAt, updated_at AS updatedAt
+            FROM crawl_queue WHERE ${where}
+            ORDER BY id LIMIT ? OFFSET ?
+        `).all(status ? [id, status, limit, offset] : [id, limit, offset]);
+        res.json({ rows, limit, offset, status: status || 'all' });
+    });
+
+    // ---- Bootstrap (auto-crawl public feeds on startup) ----
+    app.post('/api/bootstrap/run', async (req, res) => {
+        try {
+            const { runBootstrap, bootstrapStatus } = await import('../crawler/BootstrapCrawl.js');
+            const result = await runBootstrap();
+            res.json({ success: true, ...result, status: bootstrapStatus() });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+    app.get('/api/bootstrap/status', async (req, res) => {
+        const { bootstrapStatus } = await import('../crawler/BootstrapCrawl.js');
+        res.json(bootstrapStatus());
+    });
+
+    // ---- Auto-discovery (sitemap + LAN probe + scheduled re-crawl) ----
+    // Returns the current tick stats plus the configured sitemap roots
+    // and per-feature toggles so the UI can render the "auto-index"
+    // card without having to hit the config endpoint separately.
+    app.get('/api/autodiscovery/status', async (req, res) => {
+        try {
+            const { autoDiscoveryStatus } = await import('../crawler/AutoDiscovery.js');
+            res.json(autoDiscoveryStatus());
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // Manually trigger one auto-discovery tick. Useful when the user
+    // adds a new sitemap root and wants to see results without waiting
+    // for the 1-hour refresh interval.
+    app.post('/api/autodiscovery/run', async (req, res) => {
+        try {
+            const { runAutoDiscovery, autoDiscoveryStatus } = await import('../crawler/AutoDiscovery.js');
+            const sb = getServerSwitch();
+            // Always read the *current* config so the manual tick honours
+            // anything the user just saved via POST /api/autodiscovery/config.
+            const opts = {
+                sitemapRoots: (sb.getConfig('autodiscovery.sitemapRoots', '') || '')
+                    .split(',').map(s => s.trim()).filter(Boolean),
+                enableLan: sb.getConfig('autodiscovery.lanProbe', 'false') === 'true',
+                enableRecrawl: sb.getConfig('autodiscovery.recrawl', 'true') !== 'false'
+            };
+            const status = await runAutoDiscovery(opts);
+            eventLog('autodiscovery.manual', 'Manual auto-discovery tick triggered');
+            res.json({ success: true, status, opts });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // ---- LAN probe (manual trigger, NOT subject to the 5-min throttle
+    //      that the auto-discovery tick is). Returns the full host list
+    //      plus the progress counters so the UI can both display what
+    //      was found and immediately queue a crawl.
+    //
+    // Body:
+    //   { cidr?: number,        // host bits, default = first iface /24
+    //     prefixes?: string[],  // explicit x.y.z prefixes, default = all ifaces
+    //     queue?: boolean }     // if true (default) enqueue hosts as crawl
+    app.post('/api/autodiscovery/lan/scan', async (req, res) => {
+        try {
+            // `getCrawlManager`, `getDB` and `hashUrl` come from their
+            // actual modules — they are NOT re-exported by AutoDiscovery.js
+            // even though it imports them internally. Destructuring them
+            // off the AutoDiscovery import used to silently give us `undefined`
+            // here, which surfaced as the user-visible
+            // `getCrawlManager is not a function` error after a scan finished.
+            const { scanLanOnly, listNetworkInterfaces } = await import('../crawler/AutoDiscovery.js');
+
+            const body = req.body || {};
+            const cidr = Number.isInteger(body.cidr) ? body.cidr : undefined;
+            const prefixes = Array.isArray(body.prefixes) ? body.prefixes : undefined;
+            const doQueue = body.queue !== false;
+
+            const interfaces = listNetworkInterfaces();
+            const result = await scanLanOnly({ cidr, prefixes });
+
+            let crawlId = null;
+            if (doQueue && result.found && result.found.length) {
+                const manager = getCrawlManager();
+                const db = getDB();
+                crawlId = manager.createCrawl({
+                    name: `lan-scan-${new Date().toISOString().slice(0, 16)}`,
+                    baseUrl: result.found[0].url,
+                    depth: 2,
+                    maxPages: Math.min(500, result.found.length * 10),
+                    maxPagesPerHost: 10,
+                    // LAN URLs are by definition private — let the
+                    // worker through the SSRF guard for this crawl.
+                    allowPrivateHosts: true,
+                    initiator: 'autodiscovery'
+                });
+                for (const h of result.found) {
+                    try {
+                        const hash = hashUrl(h.url);
+                        const exists = db.prepare('SELECT 1 FROM urls WHERE url_hash = ?').get(hash);
+                        if (exists) continue;
+                        db.prepare(`
+                            INSERT INTO crawl_queue(crawl_id, url, url_hash, depth, status, discovered_at, updated_at)
+                            VALUES (?, ?, ?, 0, 'pending', ?, ?)
+                        `).run(crawlId, h.url, hash, Date.now(), Date.now());
+                    } catch (_) { /* dup */ }
+                }
+                eventLog('autodiscovery.lan.manual',
+                    `LAN scan queued ${result.found.length} hosts as crawl #${crawlId}`);
+            }
+            res.json({
+                success: true,
+                crawlId,
+                interfaces,
+                ...result
+            });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // Update auto-discovery config keys. We persist via the existing
+    // ServerSwitch / yacy.conf flow so the settings are visible in the
+    // config page and survive a restart.
+    app.post('/api/autodiscovery/config', (req, res) => {
+        const { sitemapRoots, lanProbe, recrawl, enabled, lanProbeAdvanced } = req.body || {};
+        const sb = getServerSwitch();
+        try {
+            if (typeof sitemapRoots === 'string') {
+                sb.setConfig('autodiscovery.sitemapRoots', sitemapRoots);
+            }
+            if (typeof lanProbe === 'boolean') {
+                sb.setConfig('autodiscovery.lanProbe', lanProbe ? 'true' : 'false');
+            }
+            if (typeof recrawl === 'boolean') {
+                sb.setConfig('autodiscovery.recrawl', recrawl ? 'true' : 'false');
+            }
+            if (typeof enabled === 'boolean') {
+                sb.setConfig('autodiscovery.enabled', enabled ? 'true' : 'false');
+            }
+            // Advanced sub-keys live under autodiscovery.lanProbe.*.
+            // Accept any object that targets those keys and round-trip
+            // booleans to "true"/"false" (yacy.conf convention).
+            if (lanProbeAdvanced && typeof lanProbeAdvanced === 'object') {
+                const boolKeys = ['https', 'vhostFuzzing', 'directoryBusting', 'linkHarvesting', 'autoQueue'];
+                for (const k of boolKeys) {
+                    if (typeof lanProbeAdvanced[k] === 'boolean') {
+                        sb.setConfig(`autodiscovery.lanProbe.${k}`, lanProbeAdvanced[k] ? 'true' : 'false');
+                    }
+                }
+                if (typeof lanProbeAdvanced.crawlDepth === 'number') {
+                    sb.setConfig('autodiscovery.lanProbe.crawlDepth', String(Math.max(0, Math.min(10, Math.floor(lanProbeAdvanced.crawlDepth)))));
+                }
+                if (typeof lanProbeAdvanced.maxPagesPerHost === 'number') {
+                    sb.setConfig('autodiscovery.lanProbe.maxPagesPerHost', String(Math.max(1, Math.min(100000, Math.floor(lanProbeAdvanced.maxPagesPerHost)))));
+                }
+                if (typeof lanProbeAdvanced.ports === 'string') {
+                    sb.setConfig('autodiscovery.lanProbe.ports', lanProbeAdvanced.ports);
+                }
+            }
+            sb.config.save?.();
+            res.json({ success: true });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // ---- Advanced LAN discovery endpoints ----
+    // GET /api/autodiscovery/discovered
+    //   Returns the discovered-URL list produced by the most recent LAN
+    //   scan. The frontend polls this every couple of seconds while a
+    //   scan is in flight to render the Hosts / VHosts / Hidden tabs.
+    app.get('/api/autodiscovery/discovered', async (req, res) => {
+        try {
+            const { getDiscoveredUrls, autoDiscoveryStatus } = await import('../crawler/AutoDiscovery.js');
+            const status = autoDiscoveryStatus();
+            res.json({
+                urls: getDiscoveredUrls(),
+                lan: status.lan,
+                config: status.config
+            });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/autodiscovery/discovered/crawl
+    //   Body: { urls: string[], depth?: number, maxPagesPerHost?: number,
+    //           crawlName?: string }
+    //   Queues the supplied URLs as a single crawl job. The crawl is
+    //   automatically granted `allowPrivateHosts=true` since the user
+    //   explicitly picked them out of the LAN scan result.
+    app.post('/api/autodiscovery/discovered/crawl', async (req, res) => {
+        try {
+            const urls = Array.isArray(req.body?.urls) ? req.body.urls : [];
+            if (!urls.length) return res.status(400).json({ error: 'urls[] required' });
+            const depth = Number.isInteger(req.body.depth) ? req.body.depth : 3;
+            const maxPagesPerHost = Number.isInteger(req.body.maxPagesPerHost) ? req.body.maxPagesPerHost : 200;
+            const maxPages = urls.length * 4 + 50;
+            const manager = getCrawlManager();
+            const db = getDB();
+            const crawlName = (req.body.crawlName || `lan-discovered-${new Date().toISOString().slice(0, 16)}`).toString();
+            const id = manager.createCrawl({
+                name: crawlName,
+                baseUrl: urls[0],
+                depth,
+                maxPages,
+                maxPagesPerHost,
+                // RFC1918 / loopback is fine — these URLs came from the
+                // local discovery flow which only fires from localhost
+                // anyway.
+                allowPrivateHosts: true,
+                initiator: req.account?.username || 'lan-discovery'
+            });
+            let added = 0;
+            let skipped = 0;
+            for (const u of urls) {
+                try {
+                    const url = String(u || '').trim();
+                    if (!url) { skipped++; continue; }
+                    const h = hashUrl(url);
+                    const exists = db.prepare('SELECT 1 FROM urls WHERE url_hash = ?').get(h);
+                    if (exists) { skipped++; continue; }
+                    const inQueue = db.prepare('SELECT 1 FROM crawl_queue WHERE crawl_id = ? AND url_hash = ?').get(id, h);
+                    if (inQueue) { skipped++; continue; }
+                    db.prepare(`
+                        INSERT INTO crawl_queue(crawl_id, url, url_hash, depth, status, discovered_at, updated_at)
+                        VALUES (?, ?, ?, 0, 'pending', ?, ?)
+                    `).run(id, url, h, Date.now(), Date.now());
+                    added++;
+                } catch (_) { skipped++; }
+            }
+            eventLog('autodiscovery.discovered.crawl',
+                `Queued ${added}/${urls.length} discovered URLs as crawl #${id} (${skipped} skipped)`);
+            res.json({ success: true, crawlId: id, added, skipped, total: urls.length });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/autodiscovery/vhost-fuzz
+    //   Body: { host, port, scheme?, extraHosts? }
+    //   Runs VHostScanner on demand without going through scanLanOnly.
+    //   Used by the "Re-run vhost fuzz" button in the UI.
+    app.post('/api/autodiscovery/vhost-fuzz', async (req, res) => {
+        try {
+            const host = (req.body?.host || '').toString().trim();
+            const port = parseInt(req.body?.port, 10);
+            if (!host || !Number.isFinite(port)) {
+                return res.status(400).json({ error: 'host and port required' });
+            }
+            const { scanVHosts } = await import('../crawler/VHostScanner.js');
+            const r = await scanVHosts(host, port, {
+                scheme: req.body?.scheme || 'http',
+                extraHosts: Array.isArray(req.body?.extraHosts) ? req.body.extraHosts : []
+            });
+            eventLog('autodiscovery.vhost_fuzz', `VHost fuzz ${host}:${port} → ${r.candidates?.length || 0} candidates`);
+            res.json({ success: true, ...r });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/autodiscovery/dir-bust
+    //   Body: { baseUrl, wordlist? }
+    //   Runs DirectoryBuster on demand. Useful for testing a custom
+    //   wordlist without kicking off a full LAN scan.
+    app.post('/api/autodiscovery/dir-bust', async (req, res) => {
+        try {
+            const baseUrl = (req.body?.baseUrl || '').toString().trim();
+            if (!baseUrl) return res.status(400).json({ error: 'baseUrl required' });
+            const { bustDirectory } = await import('../crawler/DirectoryBuster.js');
+            const r = await bustDirectory(baseUrl, {
+                wordlist: Array.isArray(req.body?.wordlist) ? req.body.wordlist : null
+            });
+            eventLog('autodiscovery.dir_bust', `Dir bust ${baseUrl} → ${r.found?.length || 0} hits (${r.durationMs}ms)`);
+            res.json({ success: true, ...r });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/autodiscovery/link-harvest
+    //   Body: { baseUrl, sources?: string[] }
+    //   Runs LinkHarvester on demand (LANscape-style deep collect).
+    app.post('/api/autodiscovery/link-harvest', async (req, res) => {
+        try {
+            const baseUrl = (req.body?.baseUrl || '').toString().trim();
+            if (!baseUrl) return res.status(400).json({ error: 'baseUrl required' });
+            const { harvestLinks } = await import('../crawler/LinkHarvester.js');
+            const r = await harvestLinks(baseUrl, {
+                sources: Array.isArray(req.body?.sources) ? req.body.sources : null
+            });
+            eventLog('autodiscovery.link_harvest', `Link harvest ${baseUrl} → ${r.entries?.length || 0} URLs`);
+            res.json({ success: true, ...r });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // ============================================================
+    // Frontier API — global URL scheduling queue
+    // ============================================================
+
+    // GET /api/frontier/stats — global frontier statistics
+    app.get('/api/frontier/stats', async (req, res) => {
+        try {
+            const { getFrontier } = await import('../crawler/Frontier.js');
+            const { frontierWorkerStats } = await import('../crawler/FrontierWorker.js');
+            res.json({
+                ...getFrontier().stats(),
+                workers: frontierWorkerStats()
+            });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // GET /api/frontier/queue — paginated queue listing
+    //   Query: state?, host?, via?, limit?, offset?
+    app.get('/api/frontier/queue', async (req, res) => {
+        try {
+            const { getFrontier } = await import('../crawler/Frontier.js');
+            const limit = Math.max(1, Math.min(parseInt(req.query.limit || '50', 10) || 50, 500));
+            const offset = Math.max(0, parseInt(req.query.offset || '0', 10) || 0);
+            const result = getFrontier().list({
+                state: req.query.state || null,
+                host: req.query.host || null,
+                via: req.query.via || null,
+                limit,
+                offset
+            });
+            res.json(result);
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/frontier/enqueue — manually add a URL
+    //   Body: { url, priority?, depth? }
+    app.post('/api/frontier/enqueue', async (req, res) => {
+        try {
+            const url = (req.body?.url || '').toString().trim();
+            if (!url) return res.status(400).json({ error: 'url required' });
+            const { getFrontier } = await import('../crawler/Frontier.js');
+            const result = getFrontier().enqueue(url, {
+                discoveredVia: 'manual',
+                priority: Number.isFinite(req.body?.priority) ? req.body.priority : 100,
+                depth: Number.isFinite(req.body?.depth) ? req.body.depth : 0
+            });
+            eventLog('frontier.enqueue', `Manual enqueue: ${url} (inserted=${result.inserted})`);
+            res.json({ success: true, ...result });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/frontier/:urlHash/recrawl — force immediate recrawl
+    app.post('/api/frontier/:urlHash/recrawl', async (req, res) => {
+        try {
+            const { getFrontier } = await import('../crawler/Frontier.js');
+            const ok = getFrontier().scheduleRecrawl(req.params.urlHash, 10);
+            if (!ok) return res.status(404).json({ error: 'not_found' });
+            eventLog('frontier.recrawl', `Forced recrawl: ${req.params.urlHash}`);
+            res.json({ success: true });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // DELETE /api/frontier/:urlHash — remove from frontier
+    app.delete('/api/frontier/:urlHash', async (req, res) => {
+        try {
+            const { getFrontier } = await import('../crawler/Frontier.js');
+            const n = getFrontier().remove(req.params.urlHash);
+            res.json({ success: true, deleted: n });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // ============================================================
+    // LAN segments API — auto-discovered network ranges
+    // ============================================================
+
+    // GET /api/lan/segments — list all known segments
+    app.get('/api/lan/segments', async (req, res) => {
+        try {
+            const { listSegments } = await import('../crawler/discovery/LanSegmentDiscovery.js');
+            res.json({ segments: listSegments({ enabledOnly: req.query.enabled === 'true' }) });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/lan/segments — manually add a segment
+    //   Body: { prefix, cidr, notes? }
+    app.post('/api/lan/segments', async (req, res) => {
+        try {
+            const prefix = (req.body?.prefix || '').toString().trim();
+            const cidr = parseInt(req.body?.cidr, 10);
+            if (!prefix || !Number.isInteger(cidr) || cidr < 8 || cidr > 32) {
+                return res.status(400).json({ error: 'prefix and cidr (8..32) required' });
+            }
+            const { addManualSegment } = await import('../crawler/discovery/LanSegmentDiscovery.js');
+            const inserted = addManualSegment(prefix, cidr, req.body?.notes || null);
+            eventLog('lan.segment.add', `Manual segment: ${prefix}/${cidr}`);
+            res.json({ success: true, inserted });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // PATCH /api/lan/segments/:id — enable/disable or update scan interval
+    //   Body: { enabled?, scanIntervalMs?, notes? }
+    app.patch('/api/lan/segments/:id', async (req, res) => {
+        try {
+            const id = parseInt(req.params.id, 10);
+            const { setSegmentEnabled } = await import('../crawler/discovery/LanSegmentDiscovery.js');
+            const db = getDB();
+            if (typeof req.body?.enabled === 'boolean') {
+                setSegmentEnabled(id, req.body.enabled);
+            }
+            if (Number.isFinite(req.body?.scanIntervalMs)) {
+                db.prepare('UPDATE lan_segments SET scan_interval_ms = ?, updated_at = ? WHERE id = ?')
+                    .run(req.body.scanIntervalMs, Date.now(), id);
+            }
+            if (typeof req.body?.notes === 'string') {
+                db.prepare('UPDATE lan_segments SET notes = ?, updated_at = ? WHERE id = ?')
+                    .run(req.body.notes, Date.now(), id);
+            }
+            res.json({ success: true });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // DELETE /api/lan/segments/:id — delete a segment
+    app.delete('/api/lan/segments/:id', async (req, res) => {
+        try {
+            const id = parseInt(req.params.id, 10);
+            const { deleteSegment } = await import('../crawler/discovery/LanSegmentDiscovery.js');
+            const n = deleteSegment(id);
+            res.json({ success: true, deleted: n });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/lan/segments/:id/scan — immediately scan this segment
+    app.post('/api/lan/segments/:id/scan', async (req, res) => {
+        try {
+            const id = parseInt(req.params.id, 10);
+            const db = getDB();
+            const seg = db.prepare('SELECT * FROM lan_segments WHERE id = ?').get(id);
+            if (!seg) return res.status(404).json({ error: 'not_found' });
+            const { scanLanOnly } = await import('../crawler/AutoDiscovery.js');
+            // Fire-and-forget: the scan runs in the background and the
+            // UI polls /api/autodiscovery/status for progress.
+            scanLanOnly({ segments: [seg] }).catch(e => {
+                ConcurrentLog.warn('LANSEG', `Manual scan of ${seg.prefix}/${seg.cidr} failed: ${e.message}`);
+            });
+            res.json({ success: true, message: 'scan_started' });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/lan/segments/discover — run auto-discovery now
+    app.post('/api/lan/segments/discover', async (req, res) => {
+        try {
+            const { discoverSegments } = await import('../crawler/discovery/LanSegmentDiscovery.js');
+            const discovered = await discoverSegments();
+            eventLog('lan.segment.discover', `Auto-discovered ${discovered.length} segment(s)`);
+            res.json({ success: true, discovered });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // ============================================================
+    // LAN hosts API — known live HTTP/HTTPS services
+    // ============================================================
+
+    // GET /api/lan/hosts — list all known live hosts
+    //   Query: limit?, offset?
+    app.get('/api/lan/hosts', async (req, res) => {
+        try {
+            const { listLanHosts } = await import('../crawler/discovery/LanSegmentDiscovery.js');
+            const limit = Math.max(1, Math.min(parseInt(req.query.limit || '100', 10) || 100, 1000));
+            const offset = Math.max(0, parseInt(req.query.offset || '0', 10) || 0);
+            res.json(listLanHosts({ limit, offset }));
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // GET /api/lan/hosts/:ip — single host detail (all ports)
+    app.get('/api/lan/hosts/:ip', async (req, res) => {
+        try {
+            const { getLanHost } = await import('../crawler/discovery/LanSegmentDiscovery.js');
+            const rows = getLanHost(req.params.ip);
+            if (!rows.length) return res.status(404).json({ error: 'not_found' });
+            res.json({ ip: req.params.ip, ports: rows });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // DELETE /api/lan/hosts/:ip — delete a host record (all ports or specific port)
+    //   Query: port?
+    app.delete('/api/lan/hosts/:ip', async (req, res) => {
+        try {
+            const { deleteLanHost } = await import('../crawler/discovery/LanSegmentDiscovery.js');
+            const port = req.query.port ? parseInt(req.query.port, 10) : null;
+            const n = deleteLanHost(req.params.ip, port);
+            res.json({ success: true, deleted: n });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
     });
 
     // ---- Auth ----
@@ -210,6 +1167,49 @@ export function setupApiRoutes(app) {
     app.delete('/api/auth/accounts/:username', (req, res) => {
         getAuth().deleteAccount(req.params.username);
         res.json({ success: true });
+    });
+    // Generic account update — only role/enabled/properties for now.
+    // Password changes go through the dedicated endpoint below so we can
+    // enforce auth (admin can change anyone; users can only change their
+    // own and must verify the old password).
+    app.patch('/api/auth/accounts/:username', (req, res) => {
+        const target = req.params.username;
+        const isSelf = req.account && req.account.username === target;
+        const isAdmin = req.account && (req.account.role === 'admin' || req.account.localhost);
+        if (!isSelf && !isAdmin) return res.status(403).json({ error: 'forbidden' });
+        try {
+            getAuth().updateAccount(target, req.body || {});
+            res.json({ success: true });
+        } catch (e) {
+            res.status(400).json({ error: e.message });
+        }
+    });
+
+    // Change password.
+    //   - Self-service: provide { currentPassword, newPassword }; user must
+    //     already be authenticated as :username.
+    //   - Admin reset: any admin can change anyone's password by omitting
+    //     currentPassword.
+    app.put('/api/auth/accounts/:username/password', (req, res) => {
+        const target = req.params.username;
+        const isSelf = req.account && req.account.username === target;
+        const isAdmin = req.account && (req.account.role === 'admin' || req.account.localhost);
+        if (!isSelf && !isAdmin) return res.status(403).json({ error: 'forbidden' });
+        if (!req.body || !req.body.newPassword) {
+            return res.status(400).json({ error: 'newPassword required' });
+        }
+        try {
+            getAuth().changePassword({
+                username: target,
+                currentPassword: req.body.currentPassword || null,
+                newPassword: req.body.newPassword,
+                actorRole: isAdmin ? 'admin' : (req.account?.role || null)
+            });
+            eventLog('auth.password_change', `Password changed for ${target} by ${req.account?.username || 'anonymous'}`);
+            res.json({ success: true });
+        } catch (e) {
+            res.status(400).json({ error: e.message });
+        }
     });
 
     // ---- Peer ----
@@ -463,12 +1463,46 @@ ${items}
         res.json(prompt);
     });
     app.post('/api/ai/answer', async (req, res) => {
-        const llmCall = req.body.llmCall; // not used server-side
         const result = await answerWithRAG(req.body.query, null, req.body);
         res.json(result);
     });
     app.get('/api/ai/tools', (req, res) => {
         res.json({ tools: MCP_TOOLS, count: MCP_TOOLS.length });
+    });
+
+    // ---- LLM configuration (OpenAI-compatible providers) ----
+    // The API key is never echoed back in cleartext; the GET endpoint
+    // returns whether one is configured, plus the base URL and model.
+    app.get('/api/llm/config', (req, res) => {
+        const cfg = getLLMConfig();
+        res.json({
+            enabled: cfg.enabled,
+            baseUrl: cfg.baseUrl,
+            model: cfg.model,
+            timeoutMs: cfg.timeoutMs,
+            apiKeyConfigured: Boolean(cfg.apiKey),
+            apiKeyMasked: cfg.apiKey ? cfg.apiKey.slice(0, 4) + '…' + cfg.apiKey.slice(-2) : ''
+        });
+    });
+    app.put('/api/llm/config', (req, res) => {
+        const sw = getServerSwitch();
+        const updates = req.body || {};
+        if (typeof updates.enabled === 'boolean') sw.setConfig('llm.enabled', updates.enabled ? 'true' : 'false');
+        if (typeof updates.baseUrl === 'string') sw.setConfig('llm.baseUrl', updates.baseUrl.replace(/\/+$/, ''));
+        if (typeof updates.model === 'string') sw.setConfig('llm.model', updates.model);
+        if (typeof updates.timeoutMs === 'number') sw.setConfig('llm.timeoutMs', String(updates.timeoutMs));
+        if (typeof updates.apiKey === 'string') sw.setConfig('llm.apiKey', updates.apiKey);
+        sw.config.save();
+        res.json({ success: true, config: getLLMConfig() });
+    });
+    app.get('/api/llm/models', async (req, res) => {
+        const cfg = getLLMConfig();
+        try {
+            const models = await listLLMModels({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, timeoutMs: cfg.timeoutMs });
+            res.json({ models });
+        } catch (e) {
+            res.status(502).json({ error: e.message, models: [] });
+        }
     });
 
     // ---- Logs ----

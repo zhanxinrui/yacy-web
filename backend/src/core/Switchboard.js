@@ -61,11 +61,21 @@ export class Switchboard extends EventEmitter {
         const urlCount = db.prepare('SELECT COUNT(*) AS c FROM urls').get().c;
         if (urlCount > 0) return;
         // Try seeds in order until one succeeds (i.e. the HTTP request returns 200).
+        // We mix English- and Chinese-language seeds so the auto-index has both
+        // vocabularies on a fresh install; the crawl queue accepts whichever
+        // responds first.
         const seeds = [
+            // English / multi-language
             'http://info.cern.ch/',
             'https://www.iana.org/',
             'http://example.com/',
-            'http://sixcooler.de/'
+            // Chinese (zh.wikipedia.org mirrors are sometimes blocked; pick
+            // sites that are reliably reachable from mainland CN networks).
+            'https://zh.wikipedia.org/wiki/Wikipedia:%E9%A6%96%E9%A1%B5',
+            'https://www.baidu.com/',
+            'https://www.zhihu.com/',
+            'https://www.csdn.net/',
+            'https://www.163.com/'
         ];
         for (const baseUrl of seeds) {
             try {

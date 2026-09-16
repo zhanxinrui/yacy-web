@@ -16,8 +16,40 @@ const STOP_WORDS = new Set([
     's','t','m','d','ll','re','ve','y','don'
 ]);
 
+// CJK character ranges — used to detect Chinese / Japanese / Korean text that
+// has no whitespace word boundaries.
+const CJK_RANGE = '[一-鿿㐀-䶿぀-ゟ゠-ヿ가-힯]';
+const CJK_RE = new RegExp(CJK_RANGE, 'g');
+
+// CJK 字符到 ASCII 字符的过渡模式：连续 CJK 字符会被 bigram 化。
+const CJK_RUN_RE = new RegExp(`${CJK_RANGE}+`, 'g');
+
+/**
+ * Extract bigrams (2-character sliding windows) from a CJK run.
+ * For input "中文搜索引擎", returns ["中文", "文搜", "搜索", "索引", "引擎"].
+ * This is the standard CJK analyzer strategy (Elasticsearch cjk_bigram):
+ *   - Emit single-char terms so 1-char queries still match
+ *   - Emit all 2-char windows so any 2+ char substring matches
+ */
+function cjkBigrams(run) {
+    const out = [];
+    const n = run.length;
+    if (n === 1) {
+        out.push(run);
+    } else {
+        for (let i = 0; i < n - 1; i++) {
+            out.push(run.slice(i, i + 2));
+        }
+    }
+    return out;
+}
+
 /**
  * Tokenize a piece of text. Returns an array of normalized terms.
+ *
+ * For non-CJK text, splits on whitespace / punctuation (English-style).
+ * For CJK text (Chinese / Japanese / Korean), emits bigrams so partial
+ * substring matches work without an external segmenter.
  */
 export function tokenize(text, options = {}) {
     const {
@@ -30,9 +62,28 @@ export function tokenize(text, options = {}) {
     } = options;
     if (!text) return [];
     const s = lowercase ? text.toLowerCase() : text;
-    // Split on non-word characters but keep intra-word dots
-    const raw = s.split(/[^a-zA-Z0-9_\u00C0-\u024F\u4E00-\u9FFF]+/);
     const out = [];
+
+    // First, isolate every CJK run, tokenize it as bigrams, and replace with
+    // a placeholder so the Latin-style split below doesn't re-emit the same
+    // CJK span as one giant token.
+    let prepared = s;
+    const runs = [];
+    prepared = prepared.replace(CJK_RUN_RE, (match, offset) => {
+        const bigrams = cjkBigrams(match);
+        for (const g of bigrams) {
+            if (g.length >= minLength && g.length <= maxLength) {
+                if (!removeStopWords || !STOP_WORDS.has(g.toLowerCase())) {
+                    out.push(g);
+                }
+            }
+        }
+        runs.push({ offset, len: match.length });
+        return ' ';
+    });
+
+    // Latin-style split (a-z, 0-9, Latin Extended, etc.)
+    const raw = prepared.split(/[^a-zA-Z0-9_\u00C0-\u024F]+/);
     for (const tok of raw) {
         if (!tok) continue;
         if (tok.length < minLength) continue;

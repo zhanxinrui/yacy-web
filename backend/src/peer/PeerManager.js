@@ -27,6 +27,22 @@ import { eventLog } from '../db/database.js';
 // YaCy seed file magic prefix
 const SEED_PREFIX = 'z|';
 
+/**
+ * Compute a coarse reachability status for a peer row. Used by
+ * `listPeers` to enrich the response.
+ *
+ *  - "active":  we successfully pinged it within the last 30 minutes
+ *  - "idle":    we have pinged it before, but not recently (or it has
+ *               some recent fail_count that we are retrying)
+ *  - "offline": no successful ping ever, or many failures
+ */
+function _peerStatus(peer, now = Date.now()) {
+    if (peer.last_ping && now - peer.last_ping < 30 * 60 * 1000) return 'active';
+    if (peer.fail_count && peer.fail_count >= 3) return 'offline';
+    if (peer.last_ping) return 'idle';
+    return 'offline';
+}
+
 export class PeerManager extends EventEmitter {
     constructor() {
         super();
@@ -60,6 +76,9 @@ export class PeerManager extends EventEmitter {
         ConcurrentLog.config('PEERS', 'Peer manager started');
         const interval = this.sb.getInt('peer.ping.interval', 30000);
         this._interval = setInterval(() => this._tick(), interval);
+        // Kick off the first sweep promptly so the UI shows fresh numbers
+        // on startup rather than waiting for the first scheduled tick.
+        setImmediate(() => this._tick());
     }
 
     stop() {
@@ -79,7 +98,18 @@ export class PeerManager extends EventEmitter {
                 this.lastSeedFetch = Date.now();
                 await this.refreshSeedList();
             }
-            // Ping a random peer every 5 minutes
+            // Probe a small batch of stale peers every tick so that all
+            // known peers converge towards an accurate reachability state.
+            // Probe rate is intentionally modest: real P2P networks have
+            // a long tail of flaky peers and aggressive sweeping makes the
+            // peer list collapse when half the network is briefly down.
+            await this.probeStalePeers();
+            // Garbage-collect peers that have consistently failed pings.
+            // Threshold is high because false-positives are costly — once
+            // a peer is GC'd we have to wait for it to re-appear in a seed
+            // list to know about it again.
+            await this.gcUnreachablePeers();
+            // Ping a random peer every 5 minutes (legacy, kept for parity)
             if (Date.now() - this.lastPingAll > 5 * 60 * 1000) {
                 this.lastPingAll = Date.now();
                 await this.pingRandomPeer();
@@ -324,43 +354,150 @@ export class PeerManager extends EventEmitter {
     }
 
     /**
-     * Ping a single peer.
+     * Ping a single peer and record the result. Returns the success flag and
+     * also updates the failure counter so the GC can act on it.
      */
     async pingPeer(peer) {
         if (!peer || !peer.address) return false;
         const url = `http://${peer.address}:${peer.port || 8090}/api/status`;
+        const db = getDB();
         try {
-            const resp = await axios.get(url, { timeout: 5000, validateStatus: () => true });
-            const db = getDB();
+            const resp = await axios.get(url, {
+                timeout: 5000,
+                validateStatus: () => true,
+                httpsAgent: new (await import('https')).Agent({ rejectUnauthorized: false })
+            });
+            const now = Date.now();
             if (resp.status === 200) {
-                db.prepare('UPDATE peers SET last_ping = ? WHERE id = ?').run(Date.now(), peer.id);
+                db.prepare(
+                    'UPDATE peers SET last_ping = ?, fail_count = 0 WHERE id = ?'
+                ).run(now, peer.id);
                 return true;
             }
-        } catch (_) { /* unreachable */ }
-        return false;
+            db.prepare(
+                'UPDATE peers SET last_ping = ?, fail_count = COALESCE(fail_count,0) + 1 WHERE id = ?'
+            ).run(now, peer.id);
+            return false;
+        } catch (_) {
+            db.prepare(
+                'UPDATE peers SET fail_count = COALESCE(fail_count,0) + 1 WHERE id = ?'
+            ).run(peer.id);
+            return false;
+        }
     }
 
     async pingRandomPeer() {
         const db = getDB();
-        const peer = db.prepare('SELECT * FROM peers WHERE address IS NOT NULL AND address != "" ORDER BY RANDOM() LIMIT 1').get();
+        const peer = db.prepare(
+            'SELECT * FROM peers WHERE address IS NOT NULL AND address != "" ORDER BY RANDOM() LIMIT 1'
+        ).get();
         if (!peer) return null;
         const success = await this.pingPeer(peer);
         return { peer: peer.peer_hash, success };
     }
 
     /**
-     * List all known peers.
+     * Probe up to `batchSize` peers that have not been pinged recently (or
+     * that have a non-zero failure count). Called once per tick so that
+     * the full peer table is gradually verified.
+     *
+     * Defaults are intentionally modest:
+     *   - batchSize = 4  (8 peers/min, ~480/hour, sweeps a few-thousand
+     *                    peer list in a few hours)
+     *   - staleMs = 60 minutes (only re-ping peers not seen for an hour)
+     */
+    async probeStalePeers({ batchSize = 4, staleMs = 60 * 60 * 1000 } = {}) {
+        const db = getDB();
+        const peers = db.prepare(
+            `SELECT * FROM peers
+             WHERE address IS NOT NULL AND address != ''
+               AND (last_ping IS NULL
+                    OR last_ping < ?
+                    OR COALESCE(fail_count, 0) > 0)
+             ORDER BY COALESCE(last_ping, 0) ASC
+             LIMIT ?`
+        ).all(Date.now() - staleMs, batchSize);
+        if (!peers.length) return { probed: 0, ok: 0, failed: 0 };
+        // Probe in parallel with a small concurrency cap
+        const results = await Promise.all(peers.map((p) => this.pingPeer(p)));
+        const ok = results.filter(Boolean).length;
+        return { probed: peers.length, ok, failed: peers.length - ok };
+    }
+
+    /**
+     * Remove peers that have failed too many consecutive pings. The
+     * defaults err on the side of keeping peers around: dropping a peer
+     * from the local DB means we lose it until a seed list mentions it
+     * again, which may take days.
+     *
+     *   - maxFails = 8 (a peer must fail 8 consecutive pings to be GC'd)
+     *   - staleMs = 30 days (a peer that has never been successfully
+     *     pinged must also not have appeared in any seed list for 30 days)
+     */
+    async gcUnreachablePeers({
+        maxFails = 8,
+        staleMs = 30 * 24 * 3600 * 1000
+    } = {}) {
+        const db = getDB();
+        // 1) peers that failed >= maxFails consecutive pings
+        const failRow = db.prepare(
+            'SELECT COUNT(*) AS c FROM peers WHERE COALESCE(fail_count,0) >= ?'
+        ).get(maxFails);
+        // 2) peers that were never pinged AND have not been seen in a
+        //    seed list for `staleMs` (30 days by default).
+        const staleRow = db.prepare(
+            'SELECT COUNT(*) AS c FROM peers WHERE last_ping IS NULL AND last_seen < ?'
+        ).get(Date.now() - staleMs);
+        if (failRow.c === 0 && staleRow.c === 0) {
+            return { removed: 0, failRemoved: 0, staleRemoved: 0 };
+        }
+        const tx = db.transaction(() => {
+            const a = db.prepare('DELETE FROM peers WHERE COALESCE(fail_count,0) >= ?').run(maxFails).changes;
+            const b = db.prepare('DELETE FROM peers WHERE last_ping IS NULL AND last_seen < ?').run(Date.now() - staleMs).changes;
+            return { a, b };
+        });
+        const r = tx();
+        const total = r.a + r.b;
+        if (total > 0) {
+            ConcurrentLog.info(
+                'PEERS',
+                `GC: removed ${r.a} peers with ${maxFails}+ fails, ${r.b} stale peers (no ping in ${Math.round(staleMs / 86400000)}d)`
+            );
+            eventLog('peer.gc', `Removed ${total} unreachable peers`);
+        }
+        return { removed: total, failRemoved: r.a, staleRemoved: r.b };
+    }
+
+    /**
+     * List all known peers. Each record is annotated with a derived
+     * `status` ("active" | "idle" | "offline") so the UI does not need to
+     * recompute it from raw timestamps.
      */
     listPeers({ limit = 100, offset = 0 } = {}) {
         const db = getDB();
-        return db.prepare('SELECT * FROM peers ORDER BY last_seen DESC LIMIT ? OFFSET ?').all(limit, offset);
+        const rows = db.prepare(
+            'SELECT * FROM peers ORDER BY last_seen DESC LIMIT ? OFFSET ?'
+        ).all(limit, offset);
+        const now = Date.now();
+        for (const r of rows) {
+            r.status = _peerStatus(r, now);
+        }
+        return rows;
     }
 
     peerStats() {
         const db = getDB();
         const total = db.prepare('SELECT COUNT(*) AS c FROM peers').get().c;
-        const active = db.prepare('SELECT COUNT(*) AS c FROM peers WHERE last_seen > ?').get(Date.now() - 30 * 60 * 1000).c;
-        const recently = db.prepare('SELECT COUNT(*) AS c FROM peers WHERE last_seen > ?').get(Date.now() - 24 * 3600 * 1000).c;
+        // "Active" means we successfully pinged the peer within the last
+        // 30 minutes. Using last_seen here was misleading because that
+        // field is bumped by every seed-list refresh, even when the peer
+        // itself is dead.
+        const active = db.prepare(
+            'SELECT COUNT(*) AS c FROM peers WHERE last_ping IS NOT NULL AND last_ping > ?'
+        ).get(Date.now() - 30 * 60 * 1000).c;
+        const recently = db.prepare(
+            'SELECT COUNT(*) AS c FROM peers WHERE last_seen > ?'
+        ).get(Date.now() - 24 * 3600 * 1000).c;
         return { total, active, recentlySeen: recently };
     }
 
