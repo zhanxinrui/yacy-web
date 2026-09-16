@@ -12,6 +12,7 @@ yarn-error.log*
 pnpm-debug.log*
 package-lock.json.bak
 .npm/
+.npm-cache/
 .yarn/
 .pnpm-store/
 .pnp.*
