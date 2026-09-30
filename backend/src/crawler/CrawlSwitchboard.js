@@ -253,25 +253,51 @@ export class CrawlManager extends EventEmitter {
                 continue;
             }
 
-            // 3) Retries exhausted, or non-retryable status code.
-            db.prepare(`UPDATE crawl_queue SET status='failed', last_error=?, attempts=?, updated_at=? WHERE id=?`)
-                .run(errMsg, attempts, Date.now(), task.id);
-            db.prepare(`UPDATE crawls SET pages_failed=pages_failed+1, last_activity_at=?, current_url=? WHERE id=?`)
-                .run(Date.now(), task.url, crawl.id);
-            this.stats.pagesFailed++;
-            // Record HTTP failure in urls (network errors with status=0
-            // are skipped — no useful HTTP status to record).
-            if (statusForLast >= 100 && statusForLast < 600) {
-                upsertUrl({
-                    url: task.url,
-                    normalized_url: task.url,
-                    host,
-                    http_status: statusForLast,
-                    failure_reason: errMsg,
-                    last_crawled: Date.now()
-                });
+            // A response we can actually work with: no transport error and
+            // a 2xx/3xx status. Anything else — an error, a 4xx, a bare
+            // status=0 — is a failure and belongs in the block below.
+            //
+            // This split is load-bearing. If a *successful* fetch falls
+            // through to the failure marking, the parse/index block below
+            // is unreachable, so no page is ever stored and — because
+            // _indexDocument is the only caller of _acceptLink — no
+            // discovered link is ever enqueued. The crawl then stops dead
+            // at its seed URLs and reports pages_crawled=0. That is what
+            // "the crawler only ever gets a handful of pages" looks like
+            // from the outside.
+            const fetchOk = !result.error && statusForLast >= 200 && statusForLast < 400;
+            if (!fetchOk) {
+                // 3) Retries exhausted, or non-retryable status code.
+                db.prepare(`UPDATE crawl_queue SET status='failed', last_error=?, attempts=?, updated_at=? WHERE id=?`)
+                    .run(errMsg, attempts, Date.now(), task.id);
+                db.prepare(`UPDATE crawls SET pages_failed=pages_failed+1, last_activity_at=?, current_url=? WHERE id=?`)
+                    .run(Date.now(), task.url, crawl.id);
+                this.stats.pagesFailed++;
+                // Record HTTP failure in urls (network errors with status=0
+                // are skipped — no useful HTTP status to record).
+                if (statusForLast >= 100 && statusForLast < 600) {
+                    upsertUrl({
+                        url: task.url,
+                        normalized_url: task.url,
+                        host,
+                        http_status: statusForLast,
+                        failure_reason: errMsg,
+                        last_crawled: Date.now()
+                    });
+                }
+                continue;
             }
-            continue;
+
+            // A 304 to a request we never conditioned (this worker sends no
+            // validators, unlike FrontierWorker) means a misbehaving origin.
+            // Take the success bookkeeping but skip parsing: there is no
+            // body, and parseDocument on an empty buffer would report a
+            // bogus parse failure.
+            if (result.notModified) {
+                db.prepare(`UPDATE crawl_queue SET status='done', last_error=NULL, attempts=?, updated_at=? WHERE id=?`)
+                    .run(attempts, Date.now(), task.id);
+                continue;
+            }
 
             // Parse & index
             try {

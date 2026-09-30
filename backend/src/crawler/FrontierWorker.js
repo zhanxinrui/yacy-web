@@ -7,7 +7,15 @@
 // workers that never exit — they just sleep when the frontier is empty.
 //
 // Key behaviours:
-//   - Per-host politeness is enforced by Frontier.next() (1s gap).
+//   - Per-host politeness is enforced by Frontier.next() (claim-time
+//     gate). It is adaptive: LAN hosts get 100ms, public hosts 500ms,
+//     scaled by the origin's observed latency and blown out on 429/503.
+//     HTTPLoader's own waitForHost() is disabled here (fetchDelay: 0)
+//     so the gap is applied exactly once, and as a non-blocking skip
+//     rather than a sleep that pins a worker to the bench.
+//   - Conditional GET: a recrawl replays If-Modified-Since / If-None-Match
+//     so an unchanged page costs a bodiless 304 instead of a full
+//     download + re-parse.
 //   - Retryable errors (DNS, timeout, 5xx, 429) get exponential backoff.
 //   - Non-retryable errors (robots, SSRF block, 4xx) fail immediately.
 //   - Successful fetches update change_rate (EMA) which drives the
@@ -136,7 +144,7 @@ export class FrontierWorker {
         this.running = false;
         this.frontier = getFrontier();
         this.sb = getServerSwitch();
-        this.stats = { fetched: 0, failed: 0, linksEnqueued: 0 };
+        this.stats = { fetched: 0, failed: 0, linksEnqueued: 0, notModified: 0 };
     }
 
     async start() {
@@ -154,7 +162,9 @@ export class FrontierWorker {
     }
 
     async _loop() {
-        const politenessMs = parseInt(this.sb.getConfig('frontier.politenessMs', '1000'), 10) || 1000;
+        // The base gap. Frontier.next() turns this into a per-host
+        // adaptive value; 500ms matches DEFAULT_POLITENESS_MS there.
+        const politenessMs = parseInt(this.sb.getConfig('frontier.politenessMs', '500'), 10) || 500;
         const maxAttempts = parseInt(this.sb.getConfig('frontier.maxAttempts', '3'), 10) || 3;
         const timeout = parseInt(this.sb.getConfig('crawl.timeoutMs', '30000'), 10) || 30000;
         const maxBytes = parseInt(this.sb.getConfig('crawl.maxFileSizeMb', '32'), 10) * 1024 * 1024;
@@ -173,18 +183,55 @@ export class FrontierWorker {
 
     async _processTask(task, opts) {
         const { maxAttempts, timeout, maxBytes, maxDepth } = opts;
+        // Conditional GET. On a recrawl we replay the validators from the
+        // last successful fetch; an unchanged page answers 304 with no
+        // body and we skip the whole parse/index pipeline below.
+        //
+        // fetchDelay: 0 — politeness is already enforced when we claimed
+        // this row. Leaving HTTPLoader's 1s waitForHost() on would apply
+        // the same rule a second time, as a blocking sleep: with 16
+        // workers that alone caps us at 16 fetches per second no matter
+        // how fast the network is. The two mechanisms also disagreed
+        // (fixed 1s here vs. adaptive gap there), so hosts the frontier
+        // wanted to slow down were being sped up again.
         const result = await fetchURL(task.url, {
             timeout,
             maxBytes,
+            fetchDelay: 0,
             userAgent: 'YaCy/2.0 (Node; +https://yacy.net) Frontier',
             allowPrivateHosts: true,   // LAN crawler — RFC1918 is the whole point
-            allowLocalhost: true
+            allowLocalhost: true,
+            ifModifiedSince: task.last_modified_header || null,
+            ifNoneMatch: task.etag || null
+        });
+
+        // Fold the outcome into the host's scheduling state on every
+        // exit path, so a 429/503 slows the next claim for this host
+        // and a fast origin speeds it up. A DNS/timeout failure also
+        // carries a responseTime, which is a latency sample too.
+        this.frontier.observeHost(task.host, {
+            responseTime: result.responseTime,
+            status: result.status,
+            error: result.error,
+            retryAfterMs: result.retryAfterMs
         });
 
         if (result.error) {
             const retryable = _isRetryableError(result);
             this.frontier.fail(task.url_hash, result.error, retryable, maxAttempts);
             this.stats.failed++;
+            return;
+        }
+
+        // 304: our copy is still current. complete() refreshes the
+        // freshness bookkeeping (last_fetched_at / change_rate / next
+        // recrawl) and keeps the stored validators; there is nothing to
+        // parse or re-index. A 304 to a request we never conditioned is
+        // a broken origin — complete() stores no validator for it, so
+        // the next recrawl goes out unconditional and self-heals.
+        if (result.notModified) {
+            this.frontier.complete(task.url_hash, result);
+            this.stats.notModified++;
             return;
         }
 
@@ -228,6 +275,7 @@ export class FrontierWorker {
                     const jsResult = await fetchURL(jsUrl, {
                         timeout: 10000,
                         maxBytes: 1024 * 1024,
+                        fetchDelay: 0,   // same politeness authority as above
                         userAgent: 'YaCy/2.0 (Node; +https://yacy.net) Frontier',
                         allowPrivateHosts: true,
                         allowLocalhost: true,
@@ -256,7 +304,11 @@ let _watchdogHandle = null;
 
 export function startFrontierWorkers(count = null) {
     const sb = getServerSwitch();
-    const n = count || parseInt(sb.getConfig('frontier.workers', '8'), 10) || 8;
+    // 16 by default. With the adaptive per-host gate the limiter is
+    // politeness, not socket count, so the pool is sized to cover a
+    // crawl spread over many distinct hosts (the usual case) while a
+    // single host still tops out at one in-flight request.
+    const n = count || parseInt(sb.getConfig('frontier.workers', '16'), 10) || 16;
     if (_workers.length) return _workers;  // already running
     for (let i = 0; i < n; i++) {
         const w = new FrontierWorker(`worker-${i}`);
@@ -293,6 +345,21 @@ export function frontierWorkerStats() {
         running: w.running,
         fetched: w.stats.fetched,
         failed: w.stats.failed,
+        notModified: w.stats.notModified,
         linksEnqueued: w.stats.linksEnqueued
     }));
+}
+
+/**
+ * Per-host politeness snapshot for the crawl dashboard: which hosts the
+ * frontier is currently throttling and why (LAN budget, measured
+ * latency, or an active 429/503 cool-off).
+ */
+export function frontierPolitenessSnapshot(limit = 10) {
+    try {
+        return getFrontier().politenessSnapshot(limit);
+    } catch (e) {
+        ConcurrentLog.warn('FRONTIER', `Politeness snapshot failed: ${e.message}`);
+        return [];
+    }
 }

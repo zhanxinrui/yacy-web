@@ -96,6 +96,30 @@ function _migrate(db) {
             db.exec('ALTER TABLE crawl_queue ADD COLUMN started_at INTEGER');
         } catch (e) { /* ignore */ }
     }
+    if (!columns('frontier').includes('last_modified_header')) {
+        // HTTP cache validators. The raw Last-Modified / ETag strings
+        // from the last successful fetch are stored verbatim (not
+        // Date.parse()d — we must replay the exact value) and sent back
+        // on the next recrawl as If-Modified-Since / If-None-Match.
+        // An unchanged page then costs a 304 (headers only) instead of
+        // a full body download plus a re-parse.
+        try {
+            db.exec('ALTER TABLE frontier ADD COLUMN last_modified_header TEXT');
+        } catch (e) { /* ignore */ }
+    }
+    if (!columns('frontier').includes('etag')) {
+        try {
+            db.exec('ALTER TABLE frontier ADD COLUMN etag TEXT');
+        } catch (e) { /* ignore */ }
+    }
+    if (!columns('frontier').includes('not_modified_count')) {
+        // How many recrawls of this URL ended in a 304. Surfaced in
+        // /api/crawl/stats so the conditional-GET hit rate is
+        // measurable rather than assumed.
+        try {
+            db.exec('ALTER TABLE frontier ADD COLUMN not_modified_count INTEGER DEFAULT 0');
+        } catch (e) { /* ignore */ }
+    }
 }
 
 // Search-query popularity log. Each row records one user search: the
@@ -478,6 +502,9 @@ CREATE TABLE IF NOT EXISTS frontier (
     last_status INTEGER,
     content_hash TEXT,                      -- sha1 of body, for change detection
     change_rate REAL DEFAULT 0,             -- EMA 0..1: 0=never changes, 1=changes every fetch
+    last_modified_header TEXT,              -- raw HTTP Last-Modified, replayed as If-Modified-Since
+    etag TEXT,                              -- raw HTTP ETag, replayed as If-None-Match
+    not_modified_count INTEGER DEFAULT 0,   -- 304 short-circuits served (bandwidth saved)
     updated_at INTEGER NOT NULL,
     UNIQUE(url_hash)
 );
@@ -486,6 +513,38 @@ CREATE INDEX IF NOT EXISTS idx_frontier_next_fetch ON frontier(state, next_fetch
 CREATE INDEX IF NOT EXISTS idx_frontier_url_hash ON frontier(url_hash);
 CREATE INDEX IF NOT EXISTS idx_frontier_discovered_via ON frontier(discovered_via);
 CREATE INDEX IF NOT EXISTS idx_frontier_state ON frontier(state, priority DESC);
+
+-- ============================================================
+-- Recrawl schedules: operator-declared recurring freshness jobs
+-- ============================================================
+-- One row = one "go refresh these URLs again" job on a cron clock.
+-- This sits one level ABOVE the adaptive recrawl logic in
+-- Frontier.js: that layer decides when a page that has *stopped
+-- changing* is worth rechecking, while these rows let an operator
+-- say "recheck this site every night regardless of how stable it
+-- looks". Both feed the same frontier table, so a scheduled run
+-- and a scheduler-driven recrawl of the same URL collapse into one
+-- row -- url_hash is UNIQUE, so overlapping schedules never
+-- double-count a URL.
+CREATE TABLE IF NOT EXISTS recrawl_schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    cron_expr TEXT NOT NULL,                          -- standard 5-field cron: min hour dom month dow
+    scope_type TEXT NOT NULL DEFAULT 'all-stale',     -- all-stale | host | crawl
+    scope_value TEXT,                                 -- host string / crawl id; NULL for all-stale
+    recrawl_mode TEXT NOT NULL DEFAULT 'stale',       -- stale = only what is due, all = every row
+    priority_boost REAL NOT NULL DEFAULT 20,          -- added on top of each row's own priority
+    max_rows INTEGER NOT NULL DEFAULT 2000,           -- 0 = uncapped; bounds the damage one run can do
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_at INTEGER,                              -- precomputed so the tick is one indexed lookup
+    last_run_at INTEGER,
+    last_run_count INTEGER NOT NULL DEFAULT 0,
+    last_run_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(name)
+);
+CREATE INDEX IF NOT EXISTS idx_recrawl_schedules_due ON recrawl_schedules(enabled, next_run_at);
 
 -- ============================================================
 -- LAN segments: auto-discovered network ranges to scan periodically

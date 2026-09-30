@@ -22,6 +22,7 @@ import { addBookmark, removeBookmark, clearBookmarks, listBookmarks, searchBookm
 import { listCounters, getEventLog, eventLog, getDB, recordSearchQuery, topSearchQueries } from '../db/database.js';
 import { proxyURL } from '../proxy/urlProxy.js';
 import { escapeXml } from '../servlets/servletsIndex.js';
+import { registerRecrawlRoutes } from './recrawlRoutes.js';
 import { getConfig } from '../config/configManager.js';
 
 // Snapshot of the most recent P2P distributed search. The NetworkPage
@@ -922,10 +923,19 @@ export function setupApiRoutes(app) {
     app.get('/api/frontier/stats', async (req, res) => {
         try {
             const { getFrontier } = await import('../crawler/Frontier.js');
-            const { frontierWorkerStats } = await import('../crawler/FrontierWorker.js');
+            const { frontierWorkerStats, frontierPolitenessSnapshot } = await import('../crawler/FrontierWorker.js');
+            const { httpTransportStats } = await import('../crawler/HTTPLoader.js');
             res.json({
                 ...getFrontier().stats(),
-                workers: frontierWorkerStats()
+                workers: frontierWorkerStats(),
+                // Per-host adaptive politeness: which hosts are currently
+                // being throttled and for what reason.
+                politeness: frontierPolitenessSnapshot(),
+                // Connection pool + DNS cache effectiveness. `dns.hitRate`
+                // and `conditionalGet.notModified` are the two numbers
+                // that show whether the bandwidth optimisations are
+                // actually paying off on this deployment.
+                transport: httpTransportStats()
             });
         } catch (e) {
             res.status(500).json({ error: e.message });
@@ -994,6 +1004,11 @@ export function setupApiRoutes(app) {
             res.status(500).json({ error: e.message });
         }
     });
+
+    // Bulk refresh + refresh schedules live in their own module so they can be
+    // mounted on a bare Express app in tests without dragging in Solr / the peer
+    // manager / the AI tooling. See backend/src/api/recrawlRoutes.js.
+    registerRecrawlRoutes(app);
 
     // ============================================================
     // LAN segments API — auto-discovered network ranges

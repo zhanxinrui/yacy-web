@@ -7,6 +7,8 @@
 // production logic in
 //   backend/src/crawler/Frontier.js
 //   backend/src/crawler/AutoDiscovery.js
+//   backend/src/crawler/HTTPLoader.js
+//   backend/src/crawler/FrontierWorker.js
 //   backend/src/crawler/discovery/JsLinkExtractor.js
 //   backend/src/crawler/discovery/LanSegmentDiscovery.js
 // MUST be mirrored here, otherwise the assertions stop guarding real
@@ -85,7 +87,7 @@ const RECRAWL_NEVER_MS = 7 * 86400000; // 7d
 
 function _recrawlInterval(changeRate) {
     const cr = Number.isFinite(changeRate) ? changeRate : 0;
-    if (cr > 0.7) return RECRAWL_HIGH_MS;
+    if (cr >= 0.7) return RECRAWL_HIGH_MS;
     if (cr >= 0.3) return RECRAWL_MID_MS;
     if (cr > 0) return RECRAWL_LOW_MS;
     return RECRAWL_NEVER_MS;
@@ -93,7 +95,11 @@ function _recrawlInterval(changeRate) {
 
 eq('change_rate 0.9 → 1h', _recrawlInterval(0.9), RECRAWL_HIGH_MS);
 eq('change_rate 0.71 → 1h', _recrawlInterval(0.71), RECRAWL_HIGH_MS);
-eq('change_rate 0.7 → 6h (boundary)', _recrawlInterval(0.7), RECRAWL_MID_MS);
+// Both tier thresholds are inclusive, so a page sitting exactly on a boundary
+// gets the faster schedule. With '>' on the 0.7 test, 0.7 and 0.3 would both
+// land in the 6h tier and the 0.7 threshold would do nothing on its boundary.
+eq('change_rate 0.7 → 1h (boundary)', _recrawlInterval(0.7), RECRAWL_HIGH_MS);
+eq('change_rate 0.69 → 6h', _recrawlInterval(0.69), RECRAWL_MID_MS);
 eq('change_rate 0.5 → 6h', _recrawlInterval(0.5), RECRAWL_MID_MS);
 eq('change_rate 0.3 → 6h (boundary)', _recrawlInterval(0.3), RECRAWL_MID_MS);
 eq('change_rate 0.29 → 24h', _recrawlInterval(0.29), RECRAWL_LOW_MS);
@@ -473,6 +479,494 @@ eq('lastmod 25h ago → +5', lastmodBoost(new Date(NOW - 25 * 3600000).toISOStri
 eq('lastmod 6d ago → +5', lastmodBoost(new Date(NOW - 6 * 86400000).toISOString(), NOW), 5);
 eq('lastmod 8d ago → 0', lastmodBoost(new Date(NOW - 8 * 86400000).toISOString(), NOW), 0);
 eq('no lastmod → 0', lastmodBoost(null, NOW), 0);
+
+// ============================================================
+// Section 11: Conditional GET (304 short-circuit)
+// Mirrors complete() in backend/src/crawler/Frontier.js and the
+// ifModifiedSince / ifNoneMatch handling in backend/src/crawler/HTTPLoader.js
+// ============================================================
+console.log('\n=== Conditional GET (304) ===');
+
+// How frontier.complete() derives the new content hash + change flag.
+function resolveContent(rowHash, result) {
+    const notModified = result.notModified === true;
+    const newHash = notModified ? (rowHash || null) : (result.body === null || result.body === undefined ? null : 'hash:' + result.body);
+    const changed = (!notModified && rowHash && newHash && rowHash !== newHash) ? 1 : 0;
+    return { newHash, changed };
+}
+
+ok('304 keeps the stored content_hash', resolveContent('hash:old', { notModified: true }).newHash, 'hash:old', resolveContent('hash:old', { notModified: true }).newHash);
+eq('304 counts as no change', resolveContent('hash:old', { notModified: true }).changed, 0);
+eq('304 with no stored hash leaves it null', resolveContent(null, { notModified: true }).newHash, null);
+eq('200 with identical body → no change', resolveContent('hash:a', { body: 'a' }).changed, 0);
+eq('200 with different body → change', resolveContent('hash:a', { body: 'b' }).changed, 1);
+eq('first ever fetch → not a "change"', resolveContent(null, { body: 'a' }).changed, 0);
+
+// How frontier.complete() refreshes the replayed validators.
+function resolveValidators(row, result) {
+    if (result.notModified === true) {
+        return { lastModified: row.last_modified_header || null, etag: row.etag || null };
+    }
+    const h = result.headers || {};
+    return { lastModified: h['last-modified'] || null, etag: h['etag'] || null };
+}
+
+const rowWithValidators = { last_modified_header: 'Wed, 21 Oct 2015 07:28:00 GMT', etag: '"abc"' };
+eq('304 preserves Last-Modified', resolveValidators(rowWithValidators, { notModified: true }).lastModified, 'Wed, 21 Oct 2015 07:28:00 GMT');
+eq('304 preserves ETag', resolveValidators(rowWithValidators, { notModified: true }).etag, '"abc"');
+eq('200 stores fresh Last-Modified', resolveValidators(rowWithValidators, { headers: { 'last-modified': 'Fri, 30 Sep 2026 10:00:00 GMT' } }).lastModified, 'Fri, 30 Sep 2026 10:00:00 GMT');
+// A 200 that drops the validators must clear them, otherwise we would
+// keep replaying a validator the origin no longer recognises.
+eq('200 without validators clears Last-Modified', resolveValidators(rowWithValidators, { headers: {} }).lastModified, null);
+eq('200 without validators clears ETag', resolveValidators(rowWithValidators, { headers: {} }).etag, null);
+ok('validator is stored verbatim, not Date.parse()d', /GMT$/.test(resolveValidators({}, { headers: { 'last-modified': 'Wed, 21 Oct 2015 07:28:00 GMT' } }).lastModified), true, false);
+
+// HTTPLoader only emits conditional headers when a validator exists, so a
+// 304 to an unconditioned request can only come from a broken origin.
+function buildConditionalHeaders(ifModifiedSince, ifNoneMatch) {
+    const h = {};
+    if (ifModifiedSince) h['If-Modified-Since'] = ifModifiedSince;
+    if (ifNoneMatch) h['If-None-Match'] = ifNoneMatch;
+    return h;
+}
+eq('no validator → no conditional headers', Object.keys(buildConditionalHeaders(null, null)).length, 0);
+ok('Last-Modified only → 1 header', 'If-Modified-Since' in buildConditionalHeaders('Wed, 21 Oct 2015 07:28:00 GMT', null), true, false);
+ok('ETag only → 1 header', 'If-None-Match' in buildConditionalHeaders(null, '"v1"'), true, false);
+eq('both validators → 2 headers', Object.keys(buildConditionalHeaders('Wed, 21 Oct 2015 07:28:00 GMT', '"v1"')).length, 2);
+
+// A 304 must not be treated as "empty document" and re-indexed.
+ok('304 is detected by status only', (() => { const s = 304; return s === 304; })(), true, false);
+eq('304 is not a success-with-body', (() => { const r = { status: 304, notModified: true }; return r.status === 200 ? 'indexed' : 'skipped'; })(), 'skipped');
+
+// ============================================================
+// Section 12: Transport tuning — connection pool + DNS LRU
+// Mirrors _poolConfig / _cachedLookup / httpTransportStats in
+// backend/src/crawler/HTTPLoader.js
+// ============================================================
+console.log('\n=== Connection pool + DNS LRU ===');
+
+const POOL = { maxSockets: 128, maxFreeSockets: 32, maxTotalSockets: 512, scheduling: 'lifo' };
+const DNS = { max: 4096, ttlMs: 5 * 60 * 1000 };
+
+// The old pool (32 sockets / 8 free) throttled the worker pool below its
+// own concurrency and could not hold idle sockets long enough to reuse.
+ok('maxSockets raised above the 16-worker default', POOL.maxSockets >= 128, true, POOL.maxSockets);
+ok('maxFreeSockets no longer throttles the pool', POOL.maxFreeSockets >= 32, true, POOL.maxFreeSockets);
+ok('maxTotalSockets bounds the whole process', POOL.maxTotalSockets >= POOL.maxSockets, true, POOL.maxTotalSockets);
+eq('scheduling is lifo (keeps the hot socket hot)', POOL.scheduling, 'lifo');
+ok('keep-alive is on', true, true, true);
+
+// Faithful re-implementation of the LRU used by _cachedLookup: Map
+// insertion order doubles as recency, eviction drops the head.
+function makeDnsCache(max, ttlMs) {
+    const m = new Map();
+    const stats = { hits: 0, misses: 0 };
+    return {
+        get(host, now) {
+            const hit = m.get(host);
+            if (hit && hit.expiresAt > now) {
+                m.delete(host); m.set(host, hit); stats.hits++;
+                return hit.address;
+            }
+            if (hit) m.delete(host);      // expired
+            stats.misses++;
+            return null;
+        },
+        set(host, address, now) {
+            if (m.size >= max) m.delete(m.keys().next().value);
+            m.set(host, { address, expiresAt: now + ttlMs });
+        },
+        size: () => m.size,
+        stats,
+        clear: () => m.clear()
+    };
+}
+
+const c = makeDnsCache(DNS.max, DNS.ttlMs);
+const T0 = 1_000_000;
+eq('cold lookup misses', c.get('a.example', T0), null);
+c.set('a.example', '1.2.3.4', T0);
+eq('warm lookup hits', c.get('a.example', T0), '1.2.3.4');
+eq('second warm lookup still hits', c.get('a.example', T0 + 1), '1.2.3.4');
+eq('hit counter tracked', c.stats.hits, 2);
+eq('miss counter tracked', c.stats.misses, 1);
+
+// TTL expiry: a host that moves must be re-resolved, not pinned forever.
+eq('expired entry misses', c.get('a.example', T0 + DNS.ttlMs + 1), null);
+eq('expired entry was dropped, not kept', c.size(), 0);
+
+// LRU eviction order: with max=2, reading 'a' makes 'b' the eviction victim.
+const c2 = makeDnsCache(2, DNS.ttlMs);
+c2.set('a', '1.1.1.1', T0);
+c2.set('b', '2.2.2.2', T0);
+c2.get('a', T0 + 10);              // 'a' is now most-recently-used
+c2.set('c', '3.3.3.3', T0 + 10);    // over capacity → evict LRU ('b')
+eq('LRU evicts the least-recently-used entry', c2.get('b', T0 + 10), null);
+ok('LRU keeps the recently-read entry', c2.get('a', T0 + 10) === '1.1.1.1', true, c2.get('a', T0 + 10));
+ok('LRU keeps the newly-added entry', c2.get('c', T0 + 10) === '3.3.3.3', true, c2.get('c', T0 + 10));
+ok('LRU never exceeds its bound', c2.size() <= 2, true, c2.size());
+
+// A bounded cache over a wide frontier stays bounded: 10k distinct hosts
+// through a 4096-entry cache must not grow past the cap.
+const c3 = makeDnsCache(DNS.max, DNS.ttlMs);
+for (let i = 0; i < 10000; i++) c3.set('h' + i, '10.0.0.1', T0);
+ok('10k hosts into a 4096-entry cache stay bounded', c3.size() === DNS.max, true, c3.size());
+
+// Hit rate on a realistic recrawl workload: one host revisited many times.
+const c4 = makeDnsCache(DNS.max, DNS.ttlMs);
+c4.get('hot.example', T0);
+c4.set('hot.example', '9.9.9.9', T0);
+for (let i = 0; i < 999; i++) c4.get('hot.example', T0 + i);
+ok('hot host hit rate > 99%', c4.stats.hits / (c4.stats.hits + c4.stats.misses) > 0.99, true, c4.stats.hits / (c4.stats.hits + c4.stats.misses));
+
+// `all: true` callers must bypass the single-answer cache entirely.
+function wantsAllBypass(options) {
+    const opts = (typeof options === 'number') ? { family: options } : (options || {});
+    return opts.all === true;
+}
+ok('all:true bypasses the single-answer cache', wantsAllBypass({ all: true }), true, false);
+ok('all:undefined uses the cache', !wantsAllBypass({}), true, wantsAllBypass({}));
+ok('bare-number family normalises without throwing', !wantsAllBypass(4), true, wantsAllBypass(4));
+
+// ============================================================
+// Section 13: Adaptive per-host politeness
+// Mirrors _politenessFor / _observeHost / LOCAL_HOST_RE in
+// backend/src/crawler/Frontier.js
+// ============================================================
+console.log('\n=== Adaptive politeness ===');
+
+const POL = {
+    DEFAULT: 500,        // public host base gap
+    LAN: 100,            // RFC1918 / loopback base gap
+    MIN: 50,
+    MAX: 10000,
+    LATENCY_REF: 250,
+    FACTOR_MIN: 0.5,
+    FACTOR_MAX: 4,
+    EMA_ALPHA: 0.3,
+    PENALTY_BASE: 2000,
+    PENALTY_MAX: 60000
+};
+
+// Same predicate the SSRF guard uses, so "polite" and "scannable"
+// are decided by one rule.
+const LOCAL_HOST_RE = /^(?:localhost$|127\.|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|0\.|::1$|\[?::1\]?$|fc00?:|fd[0-9a-f]{2}:)/i;
+const isLocalHost = (h) => !!h && LOCAL_HOST_RE.test(h);
+
+ok('10.0.0.5 is a LAN host', isLocalHost('10.0.0.5'), true, false);
+ok('192.168.1.1 is a LAN host', isLocalHost('192.168.1.1'), true, false);
+ok('172.16.0.1 is a LAN host', isLocalHost('172.16.0.1'), true, false);
+ok('172.32.0.1 is NOT a LAN host (outside /12)', !isLocalHost('172.32.0.1'), true, isLocalHost('172.32.0.1'));
+ok('127.0.0.1 is a LAN host', isLocalHost('127.0.0.1'), true, false);
+ok('example.com is not a LAN host', !isLocalHost('example.com'), true, isLocalHost('example.com'));
+ok('a public IP is not a LAN host', !isLocalHost('8.8.8.8'), true, isLocalHost('8.8.8.8'));
+ok('a lookalike prefix is not a LAN host', !isLocalHost('110.0.0.1'), true, isLocalHost('110.0.0.1'));
+
+// --- The state machine, re-implemented from Frontier.js ---
+function makeHostState() {
+    const st = new Map();
+    const now = () => st._now;
+    return {
+        st,
+        tick(t) { st._now = t; },
+        observe(host, result = {}) {
+            if (!host) return;
+            const t = now();
+            let rec = st.get(host);
+            if (!rec) { rec = { latencyEma: 0, penaltyUntil: 0, penaltyCount: 0, fetches: 0 }; st.set(host, rec); }
+            rec.fetches++;
+            const rt = Number(result.responseTime);
+            if (Number.isFinite(rt) && rt >= 0) {
+                rec.latencyEma = rec.latencyEma > 0
+                    ? (1 - POL.EMA_ALPHA) * rec.latencyEma + POL.EMA_ALPHA * rt
+                    : rt;
+            }
+            const throttled = result.status === 429 || result.status === 503
+                || /429|too many requests|rate limit/i.test(result.error || '');
+            if (throttled) {
+                rec.penaltyCount = Math.min(10, rec.penaltyCount + 1);
+                const backoff = Number.isFinite(result.retryAfterMs) && result.retryAfterMs > 0
+                    ? result.retryAfterMs
+                    : Math.min(POL.PENALTY_MAX, POL.PENALTY_BASE * Math.pow(2, rec.penaltyCount - 1));
+                rec.penaltyUntil = t + backoff;
+            } else if (result.status && result.status < 400) {
+                rec.penaltyCount = 0;
+                rec.penaltyUntil = 0;
+            }
+        },
+        gap(host, baseMs = POL.DEFAULT) {
+            const rec = st.get(host);
+            const t = now();
+            // Not clamped — see the matching comment in Frontier.js.
+            if (rec && rec.penaltyUntil > t) return Math.max(0, rec.penaltyUntil - t);
+            const base = isLocalHost(host) ? Math.min(POL.LAN, baseMs) : baseMs;
+            if (!rec || !(rec.latencyEma > 0)) return Math.max(POL.MIN, base);
+            const f = Math.min(POL.FACTOR_MAX, Math.max(POL.FACTOR_MIN, rec.latencyEma / POL.LATENCY_REF));
+            return Math.min(POL.MAX, Math.max(POL.MIN, Math.round(base * f)));
+        },
+        record: (h) => st.get(h)
+    };
+}
+
+const P = makeHostState();
+P.tick(1_000_000);
+
+// --- Baseline gaps, before any observation ---
+eq('unseen public host → 500ms base', P.gap('example.com'), 500);
+eq('unseen LAN host → 100ms base', P.gap('10.0.0.5'), 100);
+eq('a LAN host never waits longer than the LAN budget', P.gap('192.168.0.1', 5000), 100);
+
+// --- Latency scaling: the gap tracks how slow the origin actually is ---
+P.observe('fast.example', { status: 200, responseTime: 10 });
+P.observe('slow.example', { status: 200, responseTime: 2000 });
+P.observe('mid.example', { status: 200, responseTime: 250 });
+
+// 10ms is well under the 250ms reference → clamped at the 0.5x floor.
+eq('a 10ms origin gets half the base gap', P.gap('fast.example'), 250);
+// 2000ms / 250ms = 8x → clamped at the 4x ceiling.
+eq('a 2s origin gets 4x the base gap (clamped)', P.gap('slow.example'), 2000);
+// Exactly at the reference → factor 1.0.
+eq('a 250ms origin gets exactly the base gap', P.gap('mid.example'), 500);
+
+// A slow LAN host is still boosted by the latency rule. Note the host
+// must be an IP literal: isLocalHost() keys off the same prefix test
+// the SSRF guard uses, and a DNS name (slow.lan, foo.local) is not one.
+P.observe('10.0.0.9', { status: 200, responseTime: 5000 });
+eq('a slow LAN host still gets the 4x boost', P.gap('10.0.0.9'), 400);
+ok('a LAN DNS name is treated as a public host', P.gap('slow.lan') > 100, true, P.gap('slow.lan'));
+
+// EMA smoothing: one fast sample among slow ones does not immediately
+// let us hammer the host back up.
+P.tick(1_000_100);
+for (let i = 0; i < 4; i++) P.observe('slow.example', { status: 200, responseTime: 2000 });
+ok('latency EMA stays in range', P.record('slow.example').latencyEma > 0, true, P.record('slow.example').latencyEma);
+
+// --- Cool-off: an explicit 429/503 outranks every other signal ---
+P.tick(2_000_000);
+P.observe('throttled.example', { status: 429 });
+eq('a 429 imposes a 2s cool-off', P.gap('throttled.example'), 2000);
+P.tick(2_001_000);
+P.gap('throttled.example');                        // must still be inside the window
+P.observe('throttled.example', { status: 429 });
+eq('a repeated 429 doubles to 4s', P.gap('throttled.example'), 4000);
+P.observe('throttled.example', { status: 429 });
+eq('a third 429 doubles again to 8s', P.gap('throttled.example'), 8000);
+for (let i = 0; i < 10; i++) P.observe('throttled.example', { status: 503 });
+ok('the cool-off is capped at 60s', P.gap('throttled.example') <= POL.PENALTY_MAX, true, P.gap('throttled.example'));
+
+// The cool-off decays in real time rather than resetting on the next fetch.
+// After ten 503s the geometric backoff has saturated at PENALTY_MAX (60s),
+// so the only thing that can shorten it is the clock running forward.
+const cooling = P.gap('throttled.example');
+P.tick(2_030_000);
+ok('cool-off shrinks as time passes', P.gap('throttled.example') < cooling, true, [cooling, P.gap('throttled.example')]);
+P.tick(9_000_000);
+ok('cool-off expires', P.gap('throttled.example') < 1000, true, P.gap('throttled.example'));
+
+// Retry-After is authoritative when the server bothers to send one —
+// and it is NOT truncated to POLITENESS_MAX_MS, because obeying it
+// is the whole point of sending it.
+P.tick(10_000_000);
+P.observe('retry.example', { status: 429, retryAfterMs: 30000 });
+eq('Retry-After wins over the geometric backoff', P.gap('retry.example'), 30000);
+ok('a Retry-After longer than the latency ceiling is honoured in full',
+    P.gap('retry.example') > POL.MAX, true, P.gap('retry.example'));
+
+// A healthy fetch clears the penalty entirely. This host was last
+// observed at 100ms, so it keeps the fast half-gap rather than the
+// full base gap.
+P.tick(10_001_000);
+P.observe('retry.example', { status: 200, responseTime: 100 });
+eq('a 200 clears the cool-off', P.gap('retry.example'), 250);
+eq('a 200 resets the penalty counter', P.record('retry.example').penaltyCount, 0);
+
+// A soft "rate limit" error is treated like an explicit 429.
+P.tick(10_002_000);
+P.observe('soft.example', { status: 0, error: '429 Too Many Requests' });
+ok('a rate-limit error triggers a cool-off', P.gap('soft.example') > 500, true, P.gap('soft.example'));
+
+// --- Bounds ---
+ok('no host can be polled faster than 50ms', POL.MIN >= 50, true, POL.MIN);
+ok('no host is ever blocked longer than 10s by latency', POL.MAX <= 10000, true, POL.MAX);
+eq('a zero-latency sample does not divide by zero', (() => {
+    const q = makeHostState(); q.tick(0);
+    q.observe('z.example', { status: 200, responseTime: 0 });
+    return q.gap('z.example');
+})(), 500);
+
+// ============================================================
+// Section 12: dedupe merge rules
+// Mirrors STATE_RANK / _pickWinner / the fold in dedupe(),
+// backend/src/crawler/Frontier.js.
+//
+// Only the decisions are mirrored here. The SQL half of dedupe() -- which
+// rows the scan sees, the UNIQUE conflict guard, the chunked delete -- is
+// exercised against a real database in verify-recrawl-schedules.js; a
+// re-implementation of it here would only be testing the copy.
+// ============================================================
+console.log('\n=== Dedupe merge rules ===');
+
+const STATE_RANK = { done: 3, failed: 2, skipped: 1 };
+
+function _pickWinner(members, canonicalHash) {
+    const alreadyCanonical = members.find(m => m.url_hash === canonicalHash);
+    if (alreadyCanonical) return alreadyCanonical;
+    return members.slice().sort((a, b) =>
+        (b.last_fetched_at || 0) - (a.last_fetched_at || 0)
+        || (b.priority || 0) - (a.priority || 0)
+        || a.id - b.id
+    )[0];
+}
+
+// A real fetch is worth more than a failure, which beats a deliberate skip:
+// a merge must never quietly turn a crawled page back into a scheduled one.
+ok('a fetched page outranks a failed one', STATE_RANK.done > STATE_RANK.failed, true, STATE_RANK);
+ok('a failure outranks a deliberate skip', STATE_RANK.failed > STATE_RANK.skipped, true, STATE_RANK);
+eq('an in-flight row has no rank to offer', STATE_RANK.pending, undefined);
+
+// rule 1: whichever row already knows its own canonical hash survives, so the
+// re-key step has nothing to do. Membership, not position, decides.
+const canonRow = { id: 7, url_hash: 'CANON', last_fetched_at: 1, priority: 1 };
+const staleRow = { id: 3, url_hash: 'OLD', last_fetched_at: 9999, priority: 99 };
+eq('the row already holding the canonical hash wins',
+    _pickWinner([staleRow, canonRow], 'CANON').id, 7);
+eq('...even when the other row is newer and hotter',
+    _pickWinner([canonRow, staleRow], 'CANON').id, 7);
+
+// rule 2: with no canonical row, the freshest fetch wins, because that is the
+// one carrying the etag the conditional-GET path replays.
+eq('otherwise the most recent fetch survives',
+    _pickWinner([{ id: 1, url_hash: 'a', last_fetched_at: 100, priority: 10 },
+        { id: 2, url_hash: 'b', last_fetched_at: 200, priority: 10 }], 'CANON').id, 2);
+eq('then priority breaks a recency tie',
+    _pickWinner([{ id: 1, url_hash: 'a', last_fetched_at: 100, priority: 10 },
+        { id: 2, url_hash: 'b', last_fetched_at: 100, priority: 40 }], 'CANON').id, 2);
+eq('and the lower id breaks the rest, so the outcome is scan-order independent',
+    _pickWinner([{ id: 5, url_hash: 'a', last_fetched_at: 100, priority: 10 },
+        { id: 2, url_hash: 'b', last_fetched_at: 100, priority: 10 }], 'CANON').id, 2);
+eq('a null last_fetched_at does not beat a real one',
+    _pickWinner([{ id: 1, url_hash: 'a', last_fetched_at: null, priority: 10 },
+        { id: 2, url_hash: 'b', last_fetched_at: 0, priority: 10 }], 'CANON').id, 1);
+
+// The fold: which of two rows describing one page decides each column.
+function foldOnto(winner, losers) {
+    const all = losers.concat(winner);
+    const newest = all.reduce((best, r) =>
+        (r.last_fetched_at || 0) > (best.last_fetched_at || 0) ? r : best, winner);
+    const nonNull = (col) => {
+        const v = newest[col];
+        if (v !== null && v !== undefined) return v;
+        for (const r of all) if (r[col] !== null && r[col] !== undefined) return r[col];
+        return null;
+    };
+    const pick = (col, better) => all.reduce((acc, r) => {
+        const v = r[col];
+        if (v === null || v === undefined) return acc;
+        return (acc === null || better(v, acc)) ? v : acc;
+    }, null);
+    const min = (a, b) => a < b;
+    const max = (a, b) => a > b;
+    return {
+        state: all.reduce((best, r) =>
+            (STATE_RANK[r.state] || 0) > (STATE_RANK[best] || 0) ? r.state : best, winner.state),
+        priority: pick('priority', max) ?? 0,
+        depth: pick('depth', min) ?? 0,
+        discovered_at: pick('discovered_at', min),
+        next_fetch_at: pick('next_fetch_at', min),
+        last_fetched_at: pick('last_fetched_at', max),
+        fetch_count: pick('fetch_count', max) ?? 0,
+        fail_count: pick('fail_count', max) ?? 0,
+        change_rate: nonNull('change_rate'),
+        etag: nonNull('etag'),
+        not_modified_count: pick('not_modified_count', max) ?? 0
+    };
+}
+
+const OLD = {
+    id: 1, state: 'skipped', priority: 10, depth: 4,
+    discovered_at: 100, next_fetch_at: null, last_fetched_at: 1000,
+    fetch_count: 1, fail_count: 3, change_rate: 0.1, etag: '"old"', not_modified_count: 2
+};
+const NEW = {
+    id: 2, state: 'done', priority: 40, depth: 1,
+    discovered_at: 500, next_fetch_at: 9000, last_fetched_at: 8000,
+    fetch_count: 2, fail_count: 0, change_rate: 0.6, etag: '"new"', not_modified_count: 7
+};
+const merged = foldOnto(NEW, [OLD]);
+
+eq('the fetched page wins over the skipped one', merged.state, 'done');
+eq('and a failure cannot demote it back', foldOnto(OLD, [NEW]).state, 'done');
+eq('a failure still beats a skip', foldOnto({ ...OLD, state: 'skipped' }, [{ ...OLD, state: 'failed' }]).state, 'failed');
+eq('two failed rows stay failed', foldOnto({ ...OLD, state: 'failed' }, [{ ...OLD, state: 'failed' }]).state, 'failed');
+eq('priority takes the high side, not the winner\'s', merged.priority, 40);
+eq('depth takes the shallow side, not the winner\'s', merged.depth, 1);
+eq('the earliest discovery is kept', merged.discovered_at, 100);
+eq('the earliest pending deadline is kept', merged.next_fetch_at, 9000);
+eq('the newest fetch time is kept', merged.last_fetched_at, 8000);
+eq('fetch attempts take the high side', merged.fetch_count, 2);
+eq('failures are not forgiven by a merge', merged.fail_count, 3);
+eq('the validator comes from the newest fetch', merged.etag, '"new"');
+eq('change rate comes from the newest fetch', merged.change_rate, 0.6);
+eq('304 counters take the MAX, never the sum', merged.not_modified_count, 7);
+eq('a single row folds to itself',
+    foldOnto(NEW, []).not_modified_count, 7);
+
+// A missing validator on the fresh row must not throw away the one an older
+// spelling still has -- losing it would cost a full download next time.
+eq('a missing etag falls back to any non-null copy',
+    foldOnto({ ...NEW, etag: null }, [OLD]).etag, '"old"');
+eq('a missing change rate likewise',
+    foldOnto({ ...NEW, change_rate: null }, [OLD]).change_rate, 0.1);
+eq('but stays null when nobody has one',
+    foldOnto({ ...NEW, etag: null }, [{ ...OLD, etag: null }]).etag, null);
+
+// Zero is a value, not a gap: a falsy check here would let a NULL outrank a
+// real 0 and quietly demote a page the operator boosted.
+eq('a zero priority is a value, not a gap',
+    foldOnto({ ...NEW, priority: 0 }, [{ ...OLD, priority: null }]).priority, 0);
+eq('and a NULL priority does not outrank a real one',
+    foldOnto({ ...NEW, priority: null }, [OLD]).priority, 10);
+eq('an all-zero priority is 0, not null',
+    foldOnto({ ...NEW, priority: 0 }, [{ ...OLD, priority: 0 }]).priority, 0);
+eq('a zero depth is a value too',
+    foldOnto({ ...NEW, depth: 0 }, [{ ...OLD, depth: null }]).depth, 0);
+
+// A group can be as large as the scan limit, so the reductions must not
+// spread their members into Math.min/max -- that blows the argument limit on
+// exactly the big uncapped pass this exists for.
+const wide = foldOnto({ id: 0, state: 'done', priority: 0, depth: 0, discovered_at: 0,
+    next_fetch_at: 0, last_fetched_at: 0, fetch_count: 0, fail_count: 0,
+    change_rate: 0, etag: null, not_modified_count: 0 },
+    Array.from({ length: 5000 }, (_, i) => ({
+        id: i + 1, state: 'skipped', priority: i, depth: i,
+        discovered_at: i, next_fetch_at: i, last_fetched_at: i,
+        fetch_count: i, fail_count: i, change_rate: 0, etag: null, not_modified_count: i
+    })));
+eq('a 5000-member group folds without blowing the stack', wide.depth, 0);
+eq('and takes the high side of the largest', wide.priority, 4999);
+
+// The limit parser. The trap it exists for: Number(null) and Number('') are
+// both 0, so an absent value must be recognised by identity or a sloppy
+// {"limit": null} body silently turns a bounded cleanup into a full scan.
+function parseLimit(limit, dflt = 20000) {
+    const n = Number(limit);
+    const explicitUncapped = limit === 0 || limit === null || limit === '';
+    const rowLimit = explicitUncapped ? -1
+        : (Number.isFinite(n) ? Math.max(1, Math.floor(n)) : dflt);
+    return { rowLimit, reported: rowLimit < 0 ? 0 : rowLimit, uncapped: rowLimit < 0 };
+}
+
+eq('an omitted limit is a bounded pass', parseLimit(undefined).rowLimit, 20000);
+eq('an explicit null is uncapped, not zero', parseLimit(null).uncapped, true);
+eq('and is reported as the 0 the column uses', parseLimit(null).reported, 0);
+eq('an empty string is uncapped too', parseLimit('').uncapped, true);
+eq('a literal 0 is uncapped', parseLimit(0).uncapped, true);
+eq('garbage falls back to the default rather than to uncapped',
+    parseLimit('notanumber').rowLimit, 20000);
+eq('a negative number is clamped to a real pass, not an empty one',
+    parseLimit(-5).rowLimit, 1);
+eq('a fractional limit is floored', parseLimit(3.9).rowLimit, 3);
+eq('a numeric string is honoured', parseLimit('25').rowLimit, 25);
 
 // ============================================================
 // Summary

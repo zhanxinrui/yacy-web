@@ -426,11 +426,20 @@ export function dedupAll({ dryRun = true } = {}) {
             }))
         };
     }
-    let merged = 0;
+    // Count deletions, not merge operations. mergeDuplicates() also
+    // reports a 'winner re-keyed' entry when the surviving row was still
+    // carrying a pre-canonicalisation hash, and that entry removes
+    // nothing. Counting it would report more rows deleted than the table
+    // can lose -- which is exactly the kind of number a "duplicates must
+    // not be counted twice" tool must never print.
+    let removed = 0;
+    let rekeyed = 0;
     for (const g of groups) {
-        const hashes = g.items.map((it) => it.hash);
-        const result = mergeDuplicates(hashes);
-        merged += result.removed.length;
+        const result = mergeDuplicates(g.items.map((it) => it.hash));
+        for (const entry of result.removed) {
+            if (entry.note === 'winner re-keyed') rekeyed++;
+            else removed++;
+        }
     }
-    return { groups: groups.length, merged, removed: merged };
+    return { groups: groups.length, merged: removed, removed, rekeyed };
 }

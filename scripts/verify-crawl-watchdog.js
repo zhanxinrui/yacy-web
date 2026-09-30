@@ -335,6 +335,87 @@ ok('database.js migration adds started_at',
     /started_at/.test(dbSrc), true, true);
 
 // ============================================================
+// Section 7: _worker() success / failure split
+//
+// The regression this guards against: the failure-marking block used
+// to be unconditional, so a *successful* fetch was written to
+// crawl_queue as 'failed' and the "Parse & index" block below it was
+// unreachable. Nothing was ever stored, and since _indexDocument is
+// the only caller of _acceptLink, no discovered link was ever
+// enqueued — the crawl stopped at its seed URLs. Both halves below
+// matter: the table pins the classification, the source checks pin
+// the block ordering, because either one alone can be re-broken.
+// ============================================================
+console.log('\n=== _worker() success / failure split ===');
+
+/**
+ * KEEP IN SYNC with the outcome routing in _worker() in
+ * CrawlSwitchboard.js. Returns which branch the fetch falls into.
+ */
+function _classifyFetchOutcome(result) {
+    const statusForLast = Number.isFinite(result.status) ? result.status : 0;
+    const errMsg = result.error || `HTTP ${statusForLast}`;
+    const fetchOk = !result.error && statusForLast >= 200 && statusForLast < 400;
+    if (!fetchOk) return { action: 'fail', statusForLast, errMsg };
+    if (result.notModified) return { action: 'done', statusForLast, errMsg };
+    return { action: 'parse', statusForLast, errMsg };
+}
+
+const outcome = (r) => _classifyFetchOutcome(r).action;
+
+// A 2xx is the single most important case: pre-fix it resolved to
+// 'fail', which is what made the whole pipeline discard its results.
+eq('a 200 takes the parse branch', outcome({ status: 200, error: null }), 'parse');
+eq('a 200 with a body takes the parse branch', outcome({ status: 200, error: null, body: '<html></html>' }), 'parse');
+eq('a 201 takes the parse branch', outcome({ status: 201, error: null }), 'parse');
+eq('a 301 takes the parse branch', outcome({ status: 301, error: null }), 'parse');
+eq('a 399 takes the parse branch', outcome({ status: 399, error: null }), 'parse');
+
+// An error outranks the status code: this worker never conditions
+// its request, so a 304 here can only come from a broken origin.
+eq('a 304 without a body takes the done branch', outcome({ status: 304, error: null, notModified: true }), 'done');
+eq('a 200 that also reports an error still fails',
+    outcome({ status: 200, error: 'unsupported content type' }), 'fail');
+
+eq('a 400 fails', outcome({ status: 400, error: null }), 'fail');
+eq('a 403 fails', outcome({ status: 403, error: null }), 'fail');
+eq('a 404 fails', outcome({ status: 404, error: null }), 'fail');
+eq('a 410 fails', outcome({ status: 410, error: null }), 'fail');
+eq('a 429 fails', outcome({ status: 429, error: null }), 'fail');
+eq('a 500 fails', outcome({ status: 500, error: null }), 'fail');
+eq('a 503 fails', outcome({ status: 503, error: null }), 'fail');
+eq('a refused connection fails', outcome({ status: 0, error: 'ECONNREFUSED' }), 'fail');
+eq('a socket hang-up fails', outcome({ status: 0, error: 'socket hang up' }), 'fail');
+eq('a robots block fails', outcome({ status: 0, error: 'robots_disallowed' }), 'fail');
+eq('a private-host block fails', outcome({ status: 0, error: 'private_host_blocked' }), 'fail');
+eq('a missing status field fails', outcome({ error: 'invalid_url' }), 'fail');
+eq('an undefined status fails', outcome({ status: undefined, error: null }), 'fail');
+eq('a bare result object fails', outcome({}), 'fail');
+
+eq('a network failure reports status 0 in the message',
+    _classifyFetchOutcome({ status: 0, error: 'ETIMEDOUT' }).errMsg, 'ETIMEDOUT');
+eq('a 404 with no error message reports the status',
+    _classifyFetchOutcome({ status: 404 }).errMsg, 'HTTP 404');
+
+// --- Source ordering ---
+// The classification table above can stay green while the block it
+// describes gets moved back out of the guard, so also assert the
+// shape of the real source.
+ok('CrawlSwitchboard._worker gates the failure marking on !fetchOk',
+    /if\s*\(!fetchOk\)\s*\{/.test(switchboardSrc), true, true);
+ok('the failure marking lives inside the !fetchOk guard',
+    /if\s*\(!fetchOk\)\s*\{[\s\S]{0,2500}?status\s*=\s*'failed'/.test(switchboardSrc), true, true);
+
+const _splitPos = switchboardSrc.indexOf('if (!fetchOk)');
+const _parsePos = switchboardSrc.indexOf('// Parse & index');
+ok('the split is present', _splitPos >= 0, true, _splitPos);
+ok('the parse/index block follows the success split',
+    _splitPos >= 0 && _parsePos > _splitPos, true, { split: _splitPos, parse: _parsePos });
+ok('a notModified guard sits between the split and the parse block',
+    switchboardSrc.indexOf('result.notModified') > _splitPos &&
+    switchboardSrc.indexOf('result.notModified') < _parsePos, true, true);
+
+// ============================================================
 // Summary
 // ============================================================
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
