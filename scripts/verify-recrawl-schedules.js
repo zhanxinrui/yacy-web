@@ -16,6 +16,14 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { relaunchUnderBindingRuntime } from './native-binding-support.js';
+
+// Everything here is SQL against a real database, so this file needs the
+// real binding -- and build/Release holds exactly one, installed for the
+// ABI the app runs on. Re-exec under Electron when `node` is not that
+// runtime. Safe to place here: better-sqlite3 resolves its addon inside
+// `new Database()`, not at import time, so nothing has touched it yet.
+relaunchUnderBindingRuntime(import.meta.url);
 
 let passed = 0;
 let failed = 0;
@@ -122,6 +130,25 @@ const countFor = (u) => db.prepare('SELECT COUNT(*) AS c FROM frontier WHERE url
 // merge we cannot say which URL survived, only that one page is one row.
 const hashCount = (h) => db.prepare('SELECT COUNT(*) AS c FROM frontier WHERE url_hash = ?').get(h).c;
 const countAll = () => db.prepare('SELECT COUNT(*) AS c FROM frontier').get().c;
+// Enqueueing a URL for a host we have never seen registers that host as
+// a *site* and queues one root probe for it (Frontier.registerSite ->
+// _enqueueSiteProbe, 'site-probe' at priority 85). That row is a new
+// site being visited, not a second spelling of an existing page, so
+// every "how many rows did dedup leave" assertion has to discount it --
+// otherwise the site-probe feature and the dedup counters fight over
+// the same number. Tests below seed hosts straight into `frontier`,
+// bypassing the startup backfill that keeps `frontier` a subset of
+// `sites`, so they are exactly the state that trips this.
+const probeCount = (host = null) => host
+    ? db.prepare(`SELECT COUNT(*) AS c FROM frontier WHERE discovered_via='site-probe' AND host=?`).get(host).c
+    : db.prepare(`SELECT COUNT(*) AS c FROM frontier WHERE discovered_via='site-probe'`).get().c;
+// Total rows, ignoring the site-probe roots.
+const countAllNonProbe = () => countAll() - probeCount();
+// COALESCE, because seeded legacy rows carry a NULL discovered_via and
+// in SQL `NULL <> 'site-probe'` is NULL, not true -- the filter would
+// silently drop exactly the rows it is meant to keep counting.
+const countForHostNonProbe = (h) =>
+    db.prepare(`SELECT COUNT(*) AS c FROM frontier WHERE host=? AND COALESCE(discovered_via,'') <> 'site-probe'`).get(h).c;
 
 // ============================================================
 // Section 1: schema
@@ -392,7 +419,9 @@ frontier.enqueue('https://e.example/p?utm_source=again');
 eq('re-discovery does not resurrect a duplicate',
     hashCount(hashUrl('https://e.example/p')), 1);
 eq('and does not add a row for the tracking spelling either',
-    countAll(), 1);
+    countAllNonProbe(), 1);
+eq('the one extra row is the new site root probe, not a duplicate',
+    probeCount(), 1);
 
 // --- a group that already owns the canonical hash is left in place ---
 reset();
@@ -431,7 +460,7 @@ du = frontier.dedupe();
 eq('the blocked group is reported as a conflict, not merged', du.conflicts, 1);
 eq('and it is not counted as a group it cleaned', du.groups, 1);
 eq('the blocked group keeps its rows',
-    db.prepare(`SELECT COUNT(*) AS c FROM frontier WHERE host='h2.example'`).get().c, 3);
+    countForHostNonProbe('h2.example'), 3);
 eq('the other group merged anyway', du.removed, 1);
 ok('the holder row is still there', !!rowOf('https://h2.example/p/'), true, null);
 ok('and the conflict did not abort the transaction',

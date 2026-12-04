@@ -120,10 +120,29 @@ export async function startServer(opts = {}) {
 
     // Static files — serve React build or original htroot as fallback.
     // In Electron the React build lives in resources/app/frontend/dist.
+    //
+    // Cache policy matters here: index.html is the SPA entry and always
+    // references hashed asset filenames (index-BIXUA1ye.js). If the browser
+    // caches index.html itself, upgrading the app leaves the WebView pinned
+    // to the previous build's asset hashes and the user sees stale UI even
+    // though the backend is serving new files. Assets under /assets/ are
+    // content-hashed by Vite and safe to cache for a year; every other
+    // response (index.html, htroot templates, favicon) must be revalidated
+    // so an app upgrade is picked up on the next load.
     const frontendDist = path.resolve(BACKEND_ROOT, '..', 'frontend', 'dist');
     const hasFrontendBuild = fs.existsSync(frontendDist);
     if (hasFrontendBuild) {
-        app.use(express.static(frontendDist, { maxAge: '1d' }));
+        app.use(express.static(frontendDist, {
+            setHeaders: (res, filePath) => {
+                if (/[\\/]assets[\\/][^\\/]+\.[0-9a-zA-Z]{6,}\.(js|css|woff2?|png|jpg|jpeg|svg|webp)$/.test(filePath)) {
+                    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+                } else {
+                    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+                    res.setHeader('Pragma', 'no-cache');
+                    res.setHeader('Expires', '0');
+                }
+            },
+        }));
     }
     app.use('/htroot', express.static(path.join(BACKEND_ROOT, 'htroot'), { maxAge: '1d' }));
     app.use('/env', express.static(path.join(BACKEND_ROOT, 'htroot', 'env'), { maxAge: '1d' }));

@@ -21,27 +21,52 @@ export function getOrCreateWordId(word) {
 
 /**
  * Add a word→url mapping. Replaces existing one for the same (url,word) pair.
+ *
+ * The `rwi_fts` write keys off `rwi.id` — which is the FTS5 table's own
+ * rowid — rather than appending. Two reasons, and the second is the one
+ * that mattered:
+ *
+ *  1. Correctness. A bare INSERT has no uniqueness to violate, so
+ *     re-indexing a URL (every recrawl does this) appended another copy
+ *     instead of replacing the old one. FTS5 has no UPSERT, so there was
+ *     nothing to stop it and the table grew a duplicate per re-crawl:
+ *     28.5M rows against 27.0M real ones, with the duplicates carrying
+ *     full position lists and never being searched off.
+ *  2. Cost. `DELETE FROM rwi_fts WHERE url_hash = ?` looks like an index
+ *     hit and is not one — FTS5 has no secondary index on a column value,
+ *     so that predicate degrades to a full scan of the table. Deleting by
+ *     rowid is the one thing FTS5 does index.
  */
 export function addRWI(urlHash, word, positions = null, tf = 1.0) {
     const db = getDB();
     const wordHash = hashWord(word);
+    const posJson = JSON.stringify(positions);
     db.prepare(`
         INSERT INTO rwi(url_hash, word_hash, positions, tf) VALUES (?, ?, ?, ?)
         ON CONFLICT(url_hash, word_hash) DO UPDATE SET positions = excluded.positions, tf = excluded.tf
-    `).run(urlHash, wordHash, JSON.stringify(positions), tf);
-    db.prepare(`
-        INSERT INTO rwi_fts(word, url_hash, positions) VALUES (?, ?, ?)
-    `).run(word, urlHash, JSON.stringify(positions));
+    `).run(urlHash, wordHash, posJson, tf);
+    // Read the id back rather than trusting lastInsertRowid: on the
+    // DO UPDATE branch of an upsert that value is whatever row happened
+    // to be inserted last, not this row. The UNIQUE index makes this
+    // lookup a single descent.
+    const row = db.prepare('SELECT id FROM rwi WHERE url_hash = ? AND word_hash = ?').get(urlHash, wordHash);
+    if (row) {
+        db.prepare(`
+            INSERT OR REPLACE INTO rwi_fts(rowid, word, url_hash, positions) VALUES (?, ?, ?, ?)
+        `).run(row.id, word, urlHash, posJson);
+    }
     db.prepare('UPDATE words SET freq = freq + 1 WHERE word_hash = ?').run(wordHash);
 }
 
 export function removeRWI(urlHash) {
     const db = getDB();
-    const rows = db.prepare('SELECT word_hash FROM rwi WHERE url_hash = ?').all(urlHash);
+    const rows = db.prepare('SELECT id, word_hash FROM rwi WHERE url_hash = ?').all(urlHash);
     db.prepare('DELETE FROM rwi WHERE url_hash = ?').run(urlHash);
-    db.prepare('DELETE FROM rwi_fts WHERE url_hash = ?').run(urlHash);
+    const dropFts = db.prepare('DELETE FROM rwi_fts WHERE rowid = ?');
+    const decFreq = db.prepare('UPDATE words SET freq = MAX(0, freq - 1) WHERE word_hash = ?');
     for (const r of rows) {
-        db.prepare('UPDATE words SET freq = MAX(0, freq - 1) WHERE word_hash = ?').run(r.word_hash);
+        dropFts.run(r.id);
+        decFreq.run(r.word_hash);
     }
 }
 

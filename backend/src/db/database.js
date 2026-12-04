@@ -50,6 +50,14 @@ export function getDB() {
  * via PRAGMA before issuing the ALTER TABLE.
  */
 function _migrate(db) {
+    // Drop the frontier url_hash index for installs created before the
+    // schema stopped declaring it. DROP IF EXISTS makes this a no-op on
+    // every later boot, and dropping it only moves the pages to the
+    // freelist — a VACUUM is what hands them back, which the operator
+    // triggers rather than having startup rewrite a 30GB file.
+    try {
+        db.exec('DROP INDEX IF EXISTS idx_frontier_url_hash');
+    } catch (e) { /* ignore */ }
     const columns = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
     if (!columns('peers').includes('fail_count')) {
         try {
@@ -96,6 +104,31 @@ function _migrate(db) {
             db.exec('ALTER TABLE crawl_queue ADD COLUMN started_at INTEGER');
         } catch (e) { /* ignore */ }
     }
+    if (!columns('frontier').includes('crawl_id')) {
+        // Owning crawl for a frontier row. NULL means the row belongs
+        // to no task (LAN scan, sitemap, feed, cross-host links the
+        // scheduler seeded itself) and is always eligible. Rows with an
+        // owner are held back while that crawl is paused or stopped —
+        // see crawler/crawlControl.js, which is why this column has to
+        // exist at all.
+        try {
+            db.exec('ALTER TABLE frontier ADD COLUMN crawl_id INTEGER');
+        } catch (e) { /* ignore */ }
+    }
+    // Declared here and not in SCHEMA, because on an upgraded install the
+    // column does not exist yet when SCHEMA runs: `CREATE TABLE IF NOT
+    // EXISTS frontier` is a no-op against the old table, so an index over
+    // frontier(crawl_id) written into SCHEMA is built against a missing
+    // column. That aborts the whole schema script where it stands, every
+    // statement after it is silently skipped, and _migrate — the thing
+    // that would have added the column — is never reached at all. The
+    // index is idempotent, so it is created after the column is.
+    // Partial: only pending rows are ever filtered on, which is a small
+    // fraction of the table and keeps the index from doubling in size on a
+    // multi-million-row frontier.
+    try {
+        db.exec('CREATE INDEX IF NOT EXISTS idx_frontier_crawl ON frontier(crawl_id) WHERE crawl_id IS NOT NULL');
+    } catch (e) { /* ignore */ }
     if (!columns('frontier').includes('last_modified_header')) {
         // HTTP cache validators. The raw Last-Modified / ETag strings
         // from the last successful fetch are stored verbatim (not
@@ -120,6 +153,63 @@ function _migrate(db) {
             db.exec('ALTER TABLE frontier ADD COLUMN not_modified_count INTEGER DEFAULT 0');
         } catch (e) { /* ignore */ }
     }
+    if (!columns('sites').includes('host_ip')) {
+        // Resolved IP of the host, captured at fetch time from the
+        // response socket. Lets the UI show "which sites resolve to
+        // which addresses" without a live DNS lookup, and is the
+        // backing column for /api/crawl/ip-overview. Nullable: a host
+        // we have never successfully reached has no IP yet.
+        try {
+            db.exec('ALTER TABLE sites ADD COLUMN host_ip TEXT');
+            db.exec('CREATE INDEX IF NOT EXISTS idx_sites_host_ip ON sites(host_ip)');
+        } catch (e) { /* ignore */ }
+    }
+    // Sites predate this table, so backfill every host we have ever
+    // touched into `sites` or they would carry no budget at all and
+    // would be free to monopolise the worker pool forever.
+    // INSERT OR IGNORE makes it idempotent: a host already present
+    // keeps the budget state the live code gave it.
+    //
+    // The emptiness gate below is what keeps that idempotency cheap.
+    // This is a `GROUP BY host` over `frontier` — the largest table in
+    // the database — and on a large index frontier runs to tens of
+    // millions of rows. Once the hosts are present, every one of those
+    // rows resolves to a conflict and the statement writes nothing, but
+    // the scan to discover that still has to read the whole table. Left
+    // ungated it turned every single launch into a full-table scan of a
+    // 30GB index, which reads as "the app hangs on startup" rather than
+    // as a migration problem. A single existing row means the backfill
+    // has already run, and the live path now keeps `sites` current.
+    let sitesNeedBackfill = false;
+    try {
+        sitesNeedBackfill = db.prepare('SELECT COUNT(*) AS n FROM sites').get().n === 0;
+    } catch (e) { /* ignore */ }
+    if (!sitesNeedBackfill) return;
+
+    try {
+        db.exec(`
+            INSERT OR IGNORE INTO sites
+                (host, source, status, first_seen, last_seen, is_new,
+                 page_budget, pages_fetched, quota_round_no, starved_count, updated_at)
+            SELECT host, MIN(discovered_via), 'active',
+                   MIN(discovered_at), MAX(discovered_at), 1,
+                   500, 0, 0, 0, MAX(discovered_at)
+            FROM frontier WHERE host IS NOT NULL AND host <> ''
+            GROUP BY host
+        `);
+    } catch (e) { /* ignore */ }
+    try {
+        db.exec(`
+            INSERT OR IGNORE INTO sites
+                (host, source, status, first_seen, last_seen, is_new,
+                 page_budget, pages_fetched, quota_round_no, starved_count, updated_at)
+            SELECT host, 'legacy', 'active',
+                   COALESCE(MIN(last_crawled), 0), COALESCE(MAX(last_crawled), 0), 1,
+                   500, 0, 0, 0, COALESCE(MAX(last_crawled), 0)
+            FROM urls WHERE host IS NOT NULL AND host <> ''
+            GROUP BY host
+        `);
+    } catch (e) { /* ignore */ }
 }
 
 // Search-query popularity log. Each row records one user search: the
@@ -401,6 +491,29 @@ CREATE TABLE IF NOT EXISTS blacklists (
 );
 CREATE INDEX IF NOT EXISTS idx_blacklist_url ON blacklists(url_pattern);
 
+-- IP-range deny list. A separate table from the one above, on purpose:
+-- those are URL regexes matched per candidate, these are integer range
+-- comparisons on the destination address. Keeping them apart means the
+-- regex table stays a regex table and a CIDR lookup stays an index seek.
+-- See src/data/ipBlacklist.js.
+-- (No backticks in these comments: the whole schema below lives inside a
+-- template literal and one stray backtick ends the string.)
+CREATE TABLE IF NOT EXISTS ip_blacklist (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cidr TEXT NOT NULL UNIQUE,             -- canonical: host bits masked off
+    network_int INTEGER NOT NULL,          -- first address of the range
+    broadcast_int INTEGER NOT NULL,        -- last address of the range
+    description TEXT,
+    source TEXT,
+    activated INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+-- Covers the hot predicate
+--   WHERE activated = 1 AND network_int <= ? AND broadcast_int >= ?
+-- Equalities first, then the range bound, which is what makes it a
+-- seek instead of a scan. UNIQUE(cidr) already indexes cidr.
+CREATE INDEX IF NOT EXISTS idx_ip_bl_range ON ip_blacklist(activated, network_int);
+
 CREATE TABLE IF NOT EXISTS robots_cache (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     host TEXT UNIQUE NOT NULL,
@@ -409,6 +522,12 @@ CREATE TABLE IF NOT EXISTS robots_cache (
     status TEXT
 );
 
+-- SUPERSEDED by ip_blacklist above. Never written to and never read by
+-- any code — an orphan from an earlier attempt that stored regexes in a
+-- TEXT column. It is left in place rather than dropped: the CREATE is a
+-- no-op on existing databases either way, and there is no migration
+-- worth writing to drop a table nobody uses. Marked here so the next
+-- reader picks ip_blacklist and knows why this one exists.
 CREATE TABLE IF NOT EXISTS ip_blocklist (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ip_pattern TEXT UNIQUE NOT NULL,
@@ -505,14 +624,79 @@ CREATE TABLE IF NOT EXISTS frontier (
     last_modified_header TEXT,              -- raw HTTP Last-Modified, replayed as If-Modified-Since
     etag TEXT,                              -- raw HTTP ETag, replayed as If-None-Match
     not_modified_count INTEGER DEFAULT 0,   -- 304 short-circuits served (bandwidth saved)
+    -- crawl_id is what makes pause / stop per-task real. The frontier is
+    -- shared by every crawl, so without an owner column a paused task's rows
+    -- are indistinguishable from anyone else's and the workers keep
+    -- draining them.
+    -- No index over crawl_id here: it has to be created by _migrate, after the
+    -- ALTER TABLE that hands the column to installs whose frontier predates it.
+    -- See the comment on that step.
+    crawl_id INTEGER,                      -- owning crawl, NULL = unattributed (global row)
     updated_at INTEGER NOT NULL,
     UNIQUE(url_hash)
 );
+-- No index on url_hash here. The UNIQUE(url_hash) constraint above
+-- already builds one (sqlite_autoindex_frontier_1) that the conflict
+-- resolution uses, and a second index over the same column can only ever
+-- duplicate it. On a frontier of tens of millions of rows that was 2.8GB
+-- of the database spent on a lookup the existing index answers
+-- identically.
 CREATE INDEX IF NOT EXISTS idx_frontier_host_state ON frontier(host, state, next_fetch_at);
 CREATE INDEX IF NOT EXISTS idx_frontier_next_fetch ON frontier(state, next_fetch_at, priority DESC);
-CREATE INDEX IF NOT EXISTS idx_frontier_url_hash ON frontier(url_hash);
 CREATE INDEX IF NOT EXISTS idx_frontier_discovered_via ON frontier(discovered_via);
 CREATE INDEX IF NOT EXISTS idx_frontier_state ON frontier(state, priority DESC);
+-- Two indexes for the frontier stats aggregates. Without them the
+-- per-host pending rollup reads ~2M rows through idx_frontier_next_fetch and
+-- then sorts them into a temp B-tree (~5s), and the conditional-GET rollup
+-- does a full table scan looking for last_fetched_at (~2s) -- both were
+-- re-running inside crawlStats() on every console poll. The (state, host)
+-- composite lets the rollup seek state='pending' and stream host in index
+-- order (covering, no group temp-B-tree); the fetched index turns the
+-- conditional-GET scan into an index-only count. The host rollup is a plain
+-- composite, not partial: SQLite's planner refuses a partial (host)
+-- WHERE state='pending' index once ANALYZE has run and picks next_fetch
+-- with a 2M-row temp sort instead, whereas (state, host) is chosen reliably.
+CREATE INDEX IF NOT EXISTS idx_frontier_state_host ON frontier(state, host);
+CREATE INDEX IF NOT EXISTS idx_frontier_fetched ON frontier(last_fetched_at) WHERE last_fetched_at IS NOT NULL;
+
+-- ============================================================
+-- Sites: the SCHEDULING UNIT above the frontier.
+-- ============================================================
+-- Frontier is a flat URL queue ordered by (priority DESC, id ASC).
+-- That ordering alone cannot serve a multi-site crawl: one link-harvest
+-- pass drops ~500 same-host URLs with consecutive ids, so they fill
+-- the head of the candidate window and every worker piles onto the
+-- same site while everything else starves.
+--
+-- A site is the unit that fixes that. Each row is one host we have
+-- seen, how much of its page budget it has consumed this round, and
+-- how many rounds it has gone without getting served (starved_count —
+-- the signal that earns it a priority boost on the next pass).
+--
+-- site_quota_round_no is deliberately denormalised onto every row
+-- rather than kept in a side table: Frontier.next() reads the budget
+-- state on the hot path and must not join or take a second query.
+CREATE TABLE IF NOT EXISTS sites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host TEXT NOT NULL UNIQUE,
+    scheme TEXT,
+    port INTEGER,
+    source TEXT,                          -- lan-scan | link | sitemap | mdns | vhost | manual
+    status TEXT DEFAULT 'active',         -- active | dormant | excluded
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    is_new INTEGER DEFAULT 1,             -- has not yet served its first budget
+    page_budget INTEGER NOT NULL DEFAULT 500,
+    pages_fetched INTEGER NOT NULL DEFAULT 0,
+    quota_round_no INTEGER NOT NULL DEFAULT 0,
+    starved_count INTEGER NOT NULL DEFAULT 0,  -- consecutive rounds skipped for quota
+    last_crawl_at INTEGER,
+    next_crawl_at INTEGER,                -- site-level freshness deadline
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sites_status ON sites(status, is_new, next_crawl_at);
+CREATE INDEX IF NOT EXISTS idx_sites_starved ON sites(starved_count DESC);
+CREATE INDEX IF NOT EXISTS idx_sites_last_seen ON sites(last_seen DESC);
 
 -- ============================================================
 -- Recrawl schedules: operator-declared recurring freshness jobs

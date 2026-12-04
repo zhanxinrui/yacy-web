@@ -3,6 +3,7 @@
 // Equivalent to net.yacy.kelondro.blob.BEncodedURL or plasmaURL
 import crypto from 'crypto';
 import { getDB } from './database.js';
+import { removeRWI } from './wordIndex.js';
 
 // Common tracking / session parameters that real-world crawlers see
 // again and again. Stripping them keeps the same content from showing
@@ -241,9 +242,12 @@ export function deleteUrl(urlOrHash) {
     const db = getDB();
     const hash = (typeof urlOrHash === 'string' && urlOrHash.length === 22) ? urlOrHash : hashUrl(urlOrHash);
     db.prepare('DELETE FROM urls WHERE url_hash = ?').run(hash);
-    db.prepare('DELETE FROM rwi WHERE url_hash = ?').run(hash);
+    // removeRWI owns the rwi/rwi_fts teardown: it deletes the FTS5 rows
+    // by rowid instead of `WHERE url_hash = ?`, which FTS5 answers with a
+    // full scan of the table. Duplicating that DELETE here is what made
+    // purging a URL cost more the longer the instance had been running.
+    removeRWI(hash);
     db.prepare('DELETE FROM citations WHERE url_hash = ?').run(hash);
-    db.prepare('DELETE FROM rwi_fts WHERE url_hash = ?').run(hash);
 }
 
 export function urlStats() {

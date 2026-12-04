@@ -22,6 +22,14 @@ import os from 'os';
 import path from 'path';
 import http from 'http';
 import { createRequire } from 'module';
+import { relaunchUnderBindingRuntime } from './native-binding-support.js';
+
+// This file opens a real database, so it needs the real binding -- and
+// build/Release holds exactly one, installed for the ABI the app runs on.
+// Re-exec under Electron when `node` is not that runtime. Safe to place
+// here: better-sqlite3 resolves its addon inside `new Database()`, not at
+// import time, so nothing has touched the binding yet.
+relaunchUnderBindingRuntime(import.meta.url);
 
 let passed = 0;
 let failed = 0;

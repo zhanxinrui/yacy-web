@@ -22,6 +22,9 @@
 //     recrawl interval (see RecrawlScheduler).
 //   - Links extracted from the page are enqueued with depth+1 and
 //     discovered_via='link'.
+//   - A row's crawl_id is carried onto every URL we discover from it,
+//     so one task's pause actually holds back that task's whole subtree
+//     instead of just the seed URL it was created with.
 import { getFrontier } from './Frontier.js';
 import { fetchURL } from './HTTPLoader.js';
 import { parseDocument } from '../document/parsers.js';
@@ -32,6 +35,7 @@ import { getDB, incrementCounter, eventLog } from '../db/database.js';
 import { ConcurrentLog } from '../log/ConcurrentLog.js';
 import { getServerSwitch } from '../core/serverSwitch.js';
 import { extractJsLinks } from './discovery/JsLinkExtractor.js';
+import { isIpBlocked } from '../data/ipBlacklist.js';
 
 // Errors that indicate a deterministic SSRF / protocol rejection.
 // These should NEVER be retried — retrying would either waste attempts
@@ -144,7 +148,48 @@ export class FrontierWorker {
         this.running = false;
         this.frontier = getFrontier();
         this.sb = getServerSwitch();
-        this.stats = { fetched: 0, failed: 0, linksEnqueued: 0, notModified: 0 };
+        // blockedIp is declared next to the rest rather than created on
+        // first block: a counter that is absent until it fires is read by
+        // the UI as "nothing known about this" instead of "zero".
+        this.stats = { fetched: 0, failed: 0, linksEnqueued: 0, notModified: 0, blockedIp: 0 };
+        // Prepared once per worker: this runs on every attributed
+        // fetch, and re-parsing the SQL each time is pure waste on a
+        // path that fires thousands of times an hour.
+        this._noteStmt = getDB().prepare(`
+            UPDATE crawls SET
+                pages_crawled = pages_crawled + ?,
+                last_activity_at = ?,
+                status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,
+                updated_at = ?
+            WHERE id = ?
+        `);
+    }
+
+    /**
+     * Record progress against the crawl that owns `task`.
+     *
+     * Both columns used to be bumped only by the legacy crawl-centric
+     * worker, which no longer runs — so on every task created through
+     * the Frontier path `pages_crawled` stayed at 0 and
+     * `last_activity_at` stayed NULL. The task table was a list of names
+     * with no progress on it, and "did the pause take effect?" had no
+     * answer, because there was no number that should have stopped
+     * moving. The status flip off 'queued' is the same fix: a task is
+     * only 'running' once something has actually been fetched for it.
+     *
+     * A no-op for unattributed rows (crawl_id IS NULL) — a LAN scan or
+     * a sitemap root belongs to no task and has no row here to bump.
+     */
+    _noteCrawl(task, indexed) {
+        const id = task && task.crawl_id;
+        if (!id) return;
+        try {
+            this._noteStmt.run(indexed ? 1 : 0, Date.now(), Date.now(), id);
+        } catch (_) {
+            // Telemetry must never take down a fetch we already paid
+            // for. If the crawls table is missing or locked we would
+            // rather lose one counter than the page.
+        }
     }
 
     async start() {
@@ -169,6 +214,13 @@ export class FrontierWorker {
         const timeout = parseInt(this.sb.getConfig('crawl.timeoutMs', '30000'), 10) || 30000;
         const maxBytes = parseInt(this.sb.getConfig('crawl.maxFileSizeMb', '32'), 10) * 1024 * 1024;
         const maxDepth = parseInt(this.sb.getConfig('frontier.maxDepth', '10'), 10) || 10;
+        // Per-parent-page cap on how many links to the same host we
+        // will follow. Without it a single navigation page (a portal
+        // linking 400 colleague sites, a "departments" index) enqueues
+        // hundreds of same-host rows and floods the queue before the
+        // site budget in next() ever gets a chance to ration them.
+        const crossHostLinksPerPage = parseInt(
+            this.sb.getConfig('autodiscovery.explore.crossHostLinksPerPage', '50'), 10) || 50;
 
         while (this.running) {
             const task = this.frontier.next(this.id, politenessMs);
@@ -176,13 +228,33 @@ export class FrontierWorker {
                 await _sleep(1000);
                 continue;
             }
-            await this._processTask(task, { maxAttempts, timeout, maxBytes, maxDepth });
+            await this._processTask(task, { maxAttempts, timeout, maxBytes, maxDepth, crossHostLinksPerPage });
         }
         ConcurrentLog.config('FRONTIER', `Worker ${this.id} stopped`);
     }
 
     async _processTask(task, opts) {
-        const { maxAttempts, timeout, maxBytes, maxDepth } = opts;
+        const { maxAttempts, timeout, maxBytes, maxDepth, crossHostLinksPerPage } = opts;
+
+        // Last line of defence for the deny list. enqueue() refuses denied
+        // addresses and next() skips denied rows, but between a row being
+        // claimed and this line running there is a window in which a user
+        // can add a range covering the host we are about to contact. It is
+        // narrow, and it is the only place we are still sure we have not
+        // yet sent a packet.
+        //
+        // The row is released rather than failed: the URL did not fail,
+        // it was refused, and refusing it must be reversible — remove
+        // the rule and the same URL becomes crawlable again on its own.
+        // Failing it would spend retry budget and then strand it as
+        // 'failed' once the rule was gone.
+        if (isIpBlocked(task.host)) {
+            this.frontier.release(task.url_hash, { reason: 'ip_blacklisted' });
+            this.stats.blockedIp++;
+            ConcurrentLog.info('FRONTIER', `Skipped ${task.url}: address is on the IP deny list`);
+            return;
+        }
+
         // Conditional GET. On a recrawl we replay the validators from the
         // last successful fetch; an unchanged page answers 304 with no
         // body and we skip the whole parse/index pipeline below.
@@ -219,8 +291,27 @@ export class FrontierWorker {
         if (result.error) {
             const retryable = _isRetryableError(result);
             this.frontier.fail(task.url_hash, result.error, retryable, maxAttempts);
+            // Heartbeat even on failure: the watchdog reads
+            // last_activity_at to tell "slow host" from "dead task",
+            // and a crawl failing every URL is still demonstrably alive.
+            this._noteCrawl(task, false);
             this.stats.failed++;
             return;
+        }
+
+        // Past this point the fetch succeeded (a 304 included — the page
+        // is still there, which is all a site-level budget cares about).
+        // This is what graduates a brand-new site from its small
+        // first-round budget to the mature one: it has now shown us it
+        // actually serves pages.
+        this.frontier.noteSiteFetch(task.host);
+        // Record the resolved peer address against the site so the IP
+        // overview can show which hosts map to which addresses without a
+        // live DNS lookup. Best-effort: a null remoteAddress (e.g. a
+        // mocked response in tests) is skipped, and a write failure must
+        // never abort the fetch/index path.
+        if (result.remoteAddress) {
+            try { this.frontier.recordSiteIp(task.host, result.remoteAddress); } catch (_) { /* ignore */ }
         }
 
         // 304: our copy is still current. complete() refreshes the
@@ -238,6 +329,7 @@ export class FrontierWorker {
         // Success — update frontier bookkeeping first so a crash mid-
         // index doesn't leave the row in 'fetching' forever.
         this.frontier.complete(task.url_hash, result);
+        this._noteCrawl(task, true);
         this.stats.fetched++;
 
         // Parse + index
@@ -255,11 +347,23 @@ export class FrontierWorker {
         // spider off into infinity on a link-heavy site.
         const nextDepth = (task.depth || 0) + 1;
         if (nextDepth <= maxDepth && doc.links && doc.links.length > 0) {
+            // Capped per target host. This is the point where a
+            // cross-host link becomes a new site (see Frontier.enqueue),
+            // so an uncapped list of them would let one hub page mint
+            // hundreds of sites' worth of queue rows at once.
+            const perHost = new Map();
             for (const link of doc.links) {
+                let targetHost = '';
+                try { targetHost = new URL(link).host; } catch (_) { continue; }
+                if (!targetHost) continue;
+                const used = perHost.get(targetHost) || 0;
+                if (used >= crossHostLinksPerPage) continue;
+                perHost.set(targetHost, used + 1);
                 const enq = this.frontier.enqueue(link, {
                     depth: nextDepth,
                     discoveredVia: 'link',
-                    referrer: task.url
+                    referrer: task.url,
+                    crawlId: task.crawl_id
                 });
                 if (enq.inserted) this.stats.linksEnqueued++;
             }
@@ -287,7 +391,8 @@ export class FrontierWorker {
                             const enq = this.frontier.enqueue(link, {
                                 depth: nextDepth,
                                 discoveredVia: 'js-link',
-                                referrer: jsUrl
+                                referrer: jsUrl,
+                                crawlId: task.crawl_id
                             });
                             if (enq.inserted) this.stats.linksEnqueued++;
                         }
@@ -301,6 +406,7 @@ export class FrontierWorker {
 // ---- Worker pool manager ----
 let _workers = [];
 let _watchdogHandle = null;
+let _quotaHandle = null;
 
 export function startFrontierWorkers(count = null) {
     const sb = getServerSwitch();
@@ -327,6 +433,28 @@ export function startFrontierWorkers(count = null) {
         }
     }, 30000);
 
+    // Site quota rotation. Every site gets its page budget back on this
+    // clock — this is the "and keep going forever" half of the budget.
+    // Without a rotation a site would serve its quota once and then be
+    // permanently invisible, which would make the crawler converge on
+    // the first few sites it ever saw. Run once immediately so the
+    // round counter starts above whatever the table already holds.
+    const quotaRoundMs = Math.max(60000,
+        parseInt(sb.getConfig('autodiscovery.explore.roundMs', '600000'), 10) || 600000);
+    try {
+        getFrontier().resetSiteBudgets();
+    } catch (e) {
+        ConcurrentLog.warn('FRONTIER', `Initial site quota rotation failed: ${e.message}`);
+    }
+    _quotaHandle = setInterval(() => {
+        try {
+            getFrontier().resetSiteBudgets();
+        } catch (e) {
+            ConcurrentLog.warn('FRONTIER', `Site quota rotation failed: ${e.message}`);
+        }
+    }, quotaRoundMs);
+    ConcurrentLog.config('FRONTIER', `Site quota rotates every ${Math.round(quotaRoundMs / 60000)}m`);
+
     return _workers;
 }
 
@@ -336,6 +464,10 @@ export function stopFrontierWorkers() {
     if (_watchdogHandle) {
         clearInterval(_watchdogHandle);
         _watchdogHandle = null;
+    }
+    if (_quotaHandle) {
+        clearInterval(_quotaHandle);
+        _quotaHandle = null;
     }
 }
 

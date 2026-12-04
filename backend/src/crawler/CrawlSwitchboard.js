@@ -28,6 +28,10 @@ import { getServerSwitch } from '../core/serverSwitch.js';
 import { getFrontier } from './Frontier.js';
 import { startFrontierWorkers, stopFrontierWorkers, frontierWorkerStats } from './FrontierWorker.js';
 import { startRecrawlScheduler, stopRecrawlScheduler } from './RecrawlScheduler.js';
+import {
+    blockCrawl, unblockCrawl, reconcile as reconcileCrawlControl,
+    blockedCrawls, isBlockingStatus
+} from './crawlControl.js';
 
 // Errors that indicate a deterministic SSRF / protocol rejection.
 // These should NEVER be retried — retrying would either waste attempts
@@ -73,6 +77,7 @@ export class CrawlManager extends EventEmitter {
         this.running = false;
         this.activeCrawls = new Map(); // crawl_id -> { abort flag }
         this.stats = { pagesCrawled: 0, pagesFailed: 0, bytesReceived: 0 };
+        this.startedAt = null;
         this._intervalHandle = null;
         // Watchdog tick — scans for stalled crawls / stuck
         // 'fetching' queue rows every 30 seconds. Independent from
@@ -84,7 +89,20 @@ export class CrawlManager extends EventEmitter {
     start() {
         if (this.running) return;
         this.running = true;
+        this.startedAt = Date.now();
         ConcurrentLog.config('CRAWLER', 'Crawl manager started');
+        // Re-hold anything the operator parked before the last shutdown.
+        // Without this a task paused yesterday would quietly start
+        // fetching again on the next launch, because the block set lives
+        // in memory and came up empty.
+        try {
+            const { blocked } = reconcileCrawlControl(getDB());
+            if (blocked.length) {
+                ConcurrentLog.config('CRAWLER', `Holding ${blocked.length} parked crawl(s): ${blocked.join(', ')}`);
+            }
+        } catch (e) {
+            ConcurrentLog.warn('CRAWLER', `Could not reconcile crawl control state: ${e.message}`);
+        }
         // Start the persistent frontier worker pool. These workers
         // never exit — they sleep when the frontier is empty and
         // wake up every second to check for new URLs.
@@ -178,6 +196,21 @@ export class CrawlManager extends EventEmitter {
             : (parseInt(this.sb.getConfig('crawl.maxAttempts', '3'), 10) || 3);
         const maxBackoff = parseInt(this.sb.getConfig('crawl.retryMaxBackoffMs', '60000'), 10) || 60000;
         while (true) {
+            // Control checkpoint, before taking a task.
+            //
+            // Requests already in flight finish and are indexed; this
+            // stops the *next* claim. Placing it after the fetch would be
+            // pointless — by then the request has gone out and there is
+            // nothing left to cancel.
+            //
+            // NOTE: this is the legacy crawl-queue loop. It is not the
+            // path that fetches today — the FrontierWorker pool in
+            // FrontierWorker.js is, and it reads the same control state
+            // through crawler/crawlControl.js. Kept correct so the two
+            // loops agree if the legacy path is ever revived; the live
+            // pause/stop semantics are in Frontier.next().
+            const ctrl = db.prepare('SELECT status FROM crawls WHERE id = ?').get(crawl.id);
+            if (!ctrl || ctrl.status === 'paused' || ctrl.status === 'stopped') return;
             // Pick next pending URL
             const task = db.prepare(`
                 SELECT * FROM crawl_queue
@@ -320,7 +353,15 @@ export class CrawlManager extends EventEmitter {
     _checkCrawlComplete(crawlId) {
         const db = getDB();
         const remaining = db.prepare(`SELECT COUNT(*) AS c FROM crawl_queue WHERE crawl_id = ? AND status IN ('pending','fetching')`).get(crawlId).c;
-        const status = remaining === 0 ? 'finished' : 'running';
+        // An operator control state outranks the queue-derived one. This
+        // runs the moment the last worker drains, which is usually a few
+        // milliseconds after a pause — so computing the status from
+        // `remaining` alone and writing it unconditionally used to
+        // overwrite the pause the user had just asked for, and the task
+        // would flip straight back to 'running' in the UI.
+        const cur = db.prepare('SELECT status FROM crawls WHERE id = ?').get(crawlId);
+        const parked = cur && isBlockingStatus(cur.status);
+        const status = parked ? cur.status : (remaining === 0 ? 'finished' : 'running');
         db.prepare(`UPDATE crawls SET status = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?`).run(status, Date.now(), crawlId);
         return status;
     }
@@ -572,12 +613,19 @@ export class CrawlManager extends EventEmitter {
         // Also enqueue into the global frontier so the persistent
         // workers pick it up. Priority is high because this is an
         // explicit user action.
+        //
+        // crawlId is what makes pause/stop real for this task: the seed
+        // and every URL later discovered on its behalf inherit the id, so
+        // Frontier.next() can hold back exactly this subtree. See
+        // crawler/crawlControl.js.
         getFrontier().enqueue(opts.baseUrl, {
             discoveredVia: 'manual',
             priority: 100,
-            depth: 0
+            depth: 0,
+            crawlId: id
         });
         eventLog('crawl.create', `Created crawl #${id} "${name}" url=${opts.baseUrl}`);
+        this.invalidateCrawlStatsCache();
         return id;
     }
 
@@ -594,26 +642,226 @@ export class CrawlManager extends EventEmitter {
         return db.prepare('SELECT * FROM crawls ORDER BY id DESC LIMIT ? OFFSET ?').all(limit, offset);
     }
 
+    /**
+     * Park a task. Requests already in flight are deliberately not
+     * cancelled — killing them would abandon a half-written index entry
+     * and waste the request we paid for. What stops is the next claim,
+     * so the effect is visible within one fetch of the click.
+     *
+     * @returns {{ok: true, id: number, status: string} | {ok: false, error: string}}
+     */
     pauseCrawl(id) {
-        const db = getDB();
-        db.prepare("UPDATE crawls SET status = 'paused' WHERE id = ?").run(id);
-        eventLog('crawl.pause', `Paused crawl #${id}`);
+        const crawl = this._requireCrawl(id);
+        if (!crawl) return { ok: false, error: 'not_found' };
+        getDB().prepare("UPDATE crawls SET status = 'paused', updated_at = ? WHERE id = ?")
+            .run(Date.now(), crawl.id);
+        blockCrawl(crawl.id);
+        eventLog('crawl.pause', `Paused crawl #${crawl.id} by ${crawl.initiator || 'api'}`);
+        this.invalidateCrawlStatsCache();
+        return { ok: true, id: crawl.id, status: 'paused' };
     }
 
     resumeCrawl(id) {
+        const crawl = this._requireCrawl(id);
+        if (!crawl) return { ok: false, error: 'not_found' };
+        getDB().prepare("UPDATE crawls SET status = 'running', error = NULL, updated_at = ? WHERE id = ?")
+            .run(Date.now(), crawl.id);
+        unblockCrawl(crawl.id);
+        // Re-arm this task's own frontier rows. next() defers a row whose
+        // crawl is blocked (Frontier._deferCandidate) so that parked work
+        // cannot hold the candidate window open, which means a resumed
+        // crawl would otherwise sit idle for up to that defer interval
+        // with the UI saying "running". Only rows still waiting are
+        // touched; done/failed ones are left to retry-failed and restart.
+        const nowTs = Date.now();
+        const rearmed = getDB().prepare(`
+            UPDATE frontier SET next_fetch_at = ?, updated_at = ?
+            WHERE crawl_id = ? AND state = 'pending' AND next_fetch_at > ?
+        `).run(nowTs, nowTs, crawl.id, nowTs).changes;
+        eventLog('crawl.resume', `Resumed crawl #${crawl.id} by ${crawl.initiator || 'api'}` +
+            (rearmed ? `, re-armed ${rearmed} queued row(s)` : ''));
+        this.invalidateCrawlStatsCache();
+        return { ok: true, id: crawl.id, status: 'running', rearmed };
+    }
+
+    /**
+     * Stop is pause with an intent attached: the task keeps its queue so
+     * a later restart has something to run, but nothing will move it
+     * again on its own. That is the entire difference from deleteCrawl,
+     * which drops the rows outright.
+     */
+    stopCrawl(id) {
+        const crawl = this._requireCrawl(id);
+        if (!crawl) return { ok: false, error: 'not_found' };
         const db = getDB();
-        db.prepare("UPDATE crawls SET status = 'running' WHERE id = ?").run(id);
-        eventLog('crawl.resume', `Resumed crawl #${id}`);
+        db.prepare("UPDATE crawls SET status = 'stopped', updated_at = ? WHERE id = ?")
+            .run(Date.now(), crawl.id);
+        blockCrawl(crawl.id);
+        // Anything a worker had claimed but not finished goes back to
+        // pending. Left in 'fetching' those URLs would be stranded
+        // until the stale-fetching watchdog noticed, which is 30s of
+        // the task looking alive after it was stopped.
+        const released = db.prepare(`
+            UPDATE crawl_queue SET status = 'pending', updated_at = ?
+            WHERE crawl_id = ? AND status = 'fetching'
+        `).run(Date.now(), crawl.id).changes;
+        eventLog('crawl.stop', `Stopped crawl #${crawl.id} by ${crawl.initiator || 'api'}` +
+            (released ? `, released ${released} in-flight row(s)` : ''));
+        this.invalidateCrawlStatsCache();
+        return { ok: true, id: crawl.id, status: 'stopped', released };
+    }
+
+    /**
+     * Re-run a task from wherever it got to.
+     *
+     * Not the same as retry-failed, and the difference is the whole
+     * point of having both: retry-failed only lifts `failed` rows back
+     * to pending and touches nothing else, which is the right move after
+     * fixing an upstream cause. A restart means "do this job again" —
+     * it re-arms the frontier rows this task owns, including the ones
+     * already fetched, so a site that has changed since last time is
+     * actually re-read instead of served from a `done` row that will
+     * never be claimed again.
+     *
+     * @param {number} id
+     * @param {{retryFailed?: boolean}} [opts] when false (default) the
+     *   `failed` rows are left alone, so a restart does not silently
+     *   turn into a retry loop against a host that is hard-down.
+     */
+    restartCrawl(id, { retryFailed = false } = {}) {
+        const crawl = this._requireCrawl(id);
+        if (!crawl) return { ok: false, error: 'not_found' };
+        const db = getDB();
+        const now = Date.now();
+        // `skipped` is included: rows the frontier never wanted (robots
+        // disallowed, permanently unreachable) get one more chance on a
+        // deliberate re-run, since the operator is asking for the whole
+        // job rather than the part that happened to work.
+        const rearmed = db.prepare(`
+            UPDATE frontier SET state = 'pending', next_fetch_at = NULL, updated_at = ?
+            WHERE crawl_id = ? AND state IN ('done', 'skipped', 'failed')
+        `).run(now, crawl.id).changes;
+        // Anything mid-flight at the moment of the click is unreachable:
+        // the response is still coming, and we have no handle on it.
+        const released = db.prepare(`
+            UPDATE crawl_queue SET status = 'pending', updated_at = ?
+            WHERE crawl_id = ? AND status = 'fetching'
+        `).run(now, crawl.id).changes;
+        let retried = 0;
+        if (retryFailed) {
+            retried = db.prepare(`
+                UPDATE crawl_queue SET status = 'pending', last_error = NULL,
+                    next_fetch_at = NULL, updated_at = ?
+                WHERE crawl_id = ? AND status = 'failed'
+            `).run(now, crawl.id).changes;
+        }
+        db.prepare(`UPDATE crawls SET status = 'running', error = NULL, started_at = ?, finished_at = NULL, updated_at = ? WHERE id = ?`)
+            .run(now, now, crawl.id);
+        unblockCrawl(crawl.id);
+        eventLog('crawl.restart', `Restarted crawl #${crawl.id}: ${rearmed} frontier row(s) re-armed` +
+            `, ${released} in-flight released${retried ? `, ${retried} failed retried` : ''}`);
+        this.invalidateCrawlStatsCache();
+        return { ok: true, id: crawl.id, status: 'running', rearmed, released, retried };
+    }
+
+    /**
+     * @returns {object|null} the crawl row, or null when `id` is not a
+     *   positive integer or matches nothing. Control endpoints used to
+     *   UPDATE ... WHERE id = ? against a row that might not exist and
+     *   report success regardless, so a stale UI clicking pause on a
+     *   deleted task got a green check that meant nothing.
+     */
+    _requireCrawl(id) {
+        const n = parseInt(id, 10);
+        if (!Number.isFinite(n) || n <= 0) return null;
+        return getDB().prepare('SELECT * FROM crawls WHERE id = ?').get(n) || null;
     }
 
     deleteCrawl(id) {
+        const crawl = this._requireCrawl(id);
+        if (!crawl) return { ok: false, error: 'not_found' };
         const db = getDB();
-        db.prepare('DELETE FROM crawl_queue WHERE crawl_id = ?').run(id);
-        db.prepare('DELETE FROM crawls WHERE id = ?').run(id);
-        eventLog('crawl.delete', `Deleted crawl #${id}`);
+        db.prepare('DELETE FROM crawl_queue WHERE crawl_id = ?').run(crawl.id);
+        // The frontier rows go with it. They carry crawl_id, so deleting
+        // the task without them would leave the queue pointing at an id
+        // that no longer means anything — and, because a stopped task's
+        // block entry is only in memory, those rows would keep being
+        // served with nothing left in the UI to explain them.
+        const orphans = db.prepare('DELETE FROM frontier WHERE crawl_id = ?').run(crawl.id).changes;
+        db.prepare('DELETE FROM crawls WHERE id = ?').run(crawl.id);
+        unblockCrawl(crawl.id);
+        eventLog('crawl.delete', `Deleted crawl #${crawl.id}, ${orphans} frontier row(s) reclaimed`);
+        this.invalidateCrawlStatsCache();
+        return { ok: true, id: crawl.id, reclaimed: orphans };
+    }
+
+    /**
+     * Engine-level state, for the one-key start / stop controls.
+     * `stop()` is the real "stop everything": it halts the whole
+     * frontier worker pool, so in-flight requests are aborted rather
+     * than drained. Nothing shorter of process exit does that.
+     */
+    engineControl() {
+        const db = getDB();
+        const workers = frontierWorkerStats();
+        const counts = {};
+        for (const row of db.prepare(`SELECT status, COUNT(*) AS c FROM crawls GROUP BY status`).all()) {
+            counts[row.status] = row.c;
+        }
+        return {
+            running: this.running,
+            startedAt: this.startedAt || null,
+            workers,
+            parked: blockedCrawls(),
+            crawlStatus: counts
+        };
+    }
+
+    startEngine() {
+        const was = this.running;
+        this.start();
+        eventLog('crawl.engine.start', `Crawl engine started (was running: ${was})`);
+        this.invalidateCrawlStatsCache();
+        return { ok: true, running: true, wasRunning: was, control: this.engineControl() };
+    }
+
+    /**
+     * @param {{abortInFlight?: boolean}} [opts] aborting is the default
+     *   and the honest meaning of "stop"; the escape hatch exists for
+     *   the shutdown path, where the workers are about to be torn down
+     *   anyway.
+     */
+    stopEngine({ abortInFlight = true } = {}) {
+        const was = this.running;
+        if (!abortInFlight) {
+            this.running = false;
+            if (this._watchdogHandle) {
+                clearInterval(this._watchdogHandle);
+                this._watchdogHandle = null;
+            }
+        } else {
+            this.stop();
+        }
+        eventLog('crawl.engine.stop', `Crawl engine stopped by operator (was running: ${was})`);
+        this.invalidateCrawlStatsCache();
+        return { ok: true, running: this.running, wasRunning: was, control: this.engineControl() };
     }
 
     crawlStats() {
+        // 3s TTL. This endpoint is polled by the crawl console every 8s and
+        // also called inline from /api/crawl (list + stats in one round-trip).
+        // Without a cache, each poll triggers 9 SQL queries including a
+        // full frontier scan (via getFrontier().stats()), saturating SQLite
+        // and blocking the worker fetch loop. 3s is short enough that
+        // start/stop actions feel immediate (invalidateCrawlStatsCache is
+        // called on every mutation below).
+        const now = Date.now();
+        // now >= at: without it a backwards clock step makes the age negative,
+        // a negative age is under any TTL, and the counters freeze at the
+        // stale snapshot until the process restarts.
+        if (this._statsCache && now >= this._statsCache.at && now - this._statsCache.at < 3000) {
+            return this._statsCache.data;
+        }
         const db = getDB();
         const total = db.prepare('SELECT COUNT(*) AS c FROM crawls').get().c;
         const running = db.prepare("SELECT COUNT(*) AS c FROM crawls WHERE status = 'running'").get().c;
@@ -633,8 +881,13 @@ export class CrawlManager extends EventEmitter {
             ORDER BY date ASC
         `).all();
         // Frontier stats: the global queue that actually drives crawling.
-        const frontier = getFrontier().stats();
-        return {
+        // Core-only here. The console reads the frontier counters (pending /
+        // fetching / done / failed) from this 3s/8s-hot path, but never the
+        // per-host rollup or conditional-GET aggregates -- those 2M-row scans
+        // belong to the dedicated /api/frontier/stats deep-dive, not to every
+        // list poll that nests this call.
+        const frontier = getFrontier().stats({ extended: false });
+        const result = {
             total,
             running,
             queued,
@@ -650,6 +903,18 @@ export class CrawlManager extends EventEmitter {
             byStatus: { running, queued, finished, failed, paused },
             history
         };
+        this._statsCache = { at: now, data: result };
+        return result;
+    }
+
+    /**
+     * Drop the cached crawlStats result. Called by every mutation path
+     * (create/pause/resume/stop/restart/delete and engine start/stop) so
+     * the next read reflects the write. Without this, a UI action would
+     * appear to do nothing for up to 3s.
+     */
+    invalidateCrawlStatsCache() {
+        this._statsCache = null;
     }
 
     _compilePattern(pattern) {

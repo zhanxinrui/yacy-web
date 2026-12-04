@@ -319,6 +319,13 @@ export async function fetchURL(url, options = {}) {
         const contentType = resp.headers['content-type'] || '';
         const contentEncoding = resp.headers['content-encoding'] || 'identity';
         const notModified = resp.status === 304;
+        // Resolved peer address of the connection that served this
+        // response. Under keep-alive the socket is the one axios reused,
+        // which is still the address we actually reached. Surfaced so the
+        // frontier worker can record it against the site (IP overview).
+        const remoteAddress = resp.request?.socket?.remoteAddress
+            || resp.request?.res?.socket?.remoteAddress
+            || null;
         let body = resp.data;
         if (resp.data && (contentEncoding === 'gzip' || contentEncoding === 'deflate' || contentEncoding === 'br')) {
             // axios should auto-decompress; if not, the body is already decompressed
@@ -339,6 +346,7 @@ export async function fetchURL(url, options = {}) {
             retryAfterMs: _retryAfterMs(resp.headers),
             contentLength: notModified ? 0 : (resp.headers['content-length'] ? parseInt(resp.headers['content-length'], 10) : (body ? body.length : 0)),
             responseTime,
+            remoteAddress,
             error: null
         };
     } catch (e) {

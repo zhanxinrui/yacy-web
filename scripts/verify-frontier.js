@@ -44,8 +44,10 @@ console.log('\n=== Frontier priority mapping ===');
 const PRIORITY = {
     manual: 100,
     sitemap: 90,
+    'site-probe': 85,
     api: 85,
     'dir-bust': 70,
+    'mdns': 70,
     vhost: 60,
     feed: 55,
     link: 50,

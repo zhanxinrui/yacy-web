@@ -14,12 +14,29 @@
 import { app, BrowserWindow, Menu, dialog, shell, ipcMain, Tray, nativeImage } from 'electron';
 import path from 'path';
 import fs from 'fs';
+import fsp from 'fs/promises';
 import { fileURLToPath, pathToFileURL } from 'url';
 import http from 'http';
 import { spawn } from 'child_process';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// ---- Stable userData directory ----
+// Anchor the data directory to a build-independent name *before* anything
+// reads app.getPath('userData') (the single-instance lock below already
+// does). Electron derives userData from app.name, which a packaged build
+// resolves to electron-builder's productName ("YaCy Node") while dev
+// (`electron .`) resolves to package.json name ("yacy-web"). Leaving that
+// adrift means a rename or an identity change between versions silently
+// points the app at a different, empty directory — the old index looks
+// "gone" after an update even though nothing was deleted.
+//
+// Forcing the name keeps dev, packaged, and future versions on one macOS/
+// Windows/Linux directory (~/Library/Application Support/yacy-web, etc.),
+// so each machine's own local data survives version updates with zero
+// copying. Data is never bundled into the installer; it stays per-machine.
+app.setName('yacy-web');
 
 // Mode selection:
 //   - Production (packaged) -> always embed.
@@ -190,10 +207,12 @@ async function startEmbeddedBackend() {
     }
 
     // Per-user data lives outside the asar AND outside the install dir so
-    // it survives reinstall / uninstall. Layout:
-    //   <userData>/            (= %APPDATA%\YaCy Node on Windows,
-    //                            ~/Library/Application Support/YaCy Node on macOS,
-    //                            ~/.config/YaCy Node on Linux)
+    // it survives reinstall. The directory name is pinned to "yacy-web"
+    // by app.setName() at module load (see top of file), so it is the same
+    // across dev / packaged / future versions.
+    //   <userData>/            (= %APPDATA%\yacy-web on Windows,
+    //                            ~/Library/Application Support/yacy-web on macOS,
+    //                            ~/.config/yacy-web on Linux)
     //     DATA/SETTINGS/yacy.conf     — runtime config
     //     DATA/INDEX/yacy-index.db    — sqlite
     //     DATA/HTCACHE/...            — crawled HTML
@@ -210,13 +229,21 @@ async function startEmbeddedBackend() {
     //    is empty and the source still has files (which is the install/
     //    reinstall-but-not-yet-uninstalled window).
     const legacyDataHome = path.join(backendRoot, 'data', 'DATA');
-    migrateLegacyDataIfNeeded(dataHome, legacyDataHome);
+    await migrateLegacyDataIfNeeded(dataHome, legacyDataHome);
 
-    // -- Backup: snapshot the whole DATA tree into <userData>/BACKUPS once
-    //    per session, but only if there is real content. Gives the user a
-    //    recovery point even if a later bug or accidental delete nukes the
-    //    live tree.
-    backupDataTree(dataHome);
+    // -- Backup: snapshot the DATA tree into <userData>/BACKUPS once per
+    //    session, but only if there is real content. Gives the user a
+    //    recovery point even if a later bug or accidental delete nukes
+    //    the live tree.
+    //
+    //    Deliberately not awaited. The snapshot is a courtesy, not a
+    //    precondition for running, and holding the window hostage until
+    //    it finishes means a slow disk reads as a dead application.
+    //    backupDataTree skips oversized files, so this stays small even
+    //    on a large index.
+    backupDataTree(dataHome).catch((err) => {
+        appLog.warn('[YaCy] Data backup failed (non-fatal):', err);
+    });
 
     // Make sure the backend can resolve its node_modules. After
     // asarUnpack the actual filesystem path is process.resourcesPath
@@ -235,22 +262,48 @@ async function startEmbeddedBackend() {
     return handle;
 }
 
-// Recursive directory copy used by the legacy-data migration. Streams file
-// contents to handle multi-GB index databases without blowing up RAM.
-function copyDirRecursive(src, dst) {
-    if (!fs.existsSync(src)) return;
+// Largest single file we will duplicate into a snapshot, and the most
+// files one snapshot may contain. The index database is both the biggest
+// file and the least worth copying byte-for-byte: it is a cache of pages
+// that the crawler can fetch again, whereas SETTINGS is the user's actual
+// configuration. Copying a multi-gigabyte database synchronously on every
+// launch blocked the main process long enough that the app looked dead,
+// and filled the disk with duplicates of a file the user cannot restore
+// from any other snapshot anyway.
+const SNAPSHOT_MAX_FILE_BYTES = 512 * 1024 * 1024;
+const SNAPSHOT_MAX_FILES = 20000;
+
+// Recursive directory copy. Async so a multi-gigabyte copy yields the
+// event loop between files instead of freezing the window, and so the
+// caller can decide whether to await it. `budget` carries the running
+// totals across the whole walk; files over the caps are recorded and
+// skipped rather than truncated — a partial SQLite file is worse than no
+// backup at all.
+async function copyDirRecursive(src, dst, budget = { files: 0, bytes: 0, skipped: [] }) {
+    if (!fs.existsSync(src)) return budget;
     const stat = fs.statSync(src);
     if (stat.isDirectory()) {
         fs.mkdirSync(dst, { recursive: true });
         for (const entry of fs.readdirSync(src)) {
-            copyDirRecursive(path.join(src, entry), path.join(dst, entry));
+            await copyDirRecursive(path.join(src, entry), path.join(dst, entry), budget);
         }
     } else if (stat.isFile()) {
+        if (stat.size > SNAPSHOT_MAX_FILE_BYTES) {
+            budget.skipped.push({ file: src, bytes: stat.size, reason: 'oversized' });
+            return budget;
+        }
+        if (budget.files >= SNAPSHOT_MAX_FILES) {
+            budget.skipped.push({ file: src, bytes: stat.size, reason: 'file-count' });
+            return budget;
+        }
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         // Use copyFile so we get a real bytes-on-disk duplicate, not a
         // hardlink that would still evaporate if the source is wiped.
-        fs.copyFileSync(src, dst);
+        await fsp.copyFile(src, dst);
+        budget.files += 1;
+        budget.bytes += stat.size;
     }
+    return budget;
 }
 
 // Returns true if `dir` exists and contains at least one entry (file or
@@ -269,7 +322,7 @@ function isTreeNonEmpty(dir) {
 // Migrate any data still sitting inside the install dir over to the new
 // userData location. Safe to call on every boot — it only does work when
 // the new tree is empty AND the legacy tree is non-empty.
-function migrateLegacyDataIfNeeded(newDataHome, legacyDataHome) {
+async function migrateLegacyDataIfNeeded(newDataHome, legacyDataHome) {
     try {
         if (isTreeNonEmpty(newDataHome)) {
             // New tree already populated — nothing to do.
@@ -282,44 +335,56 @@ function migrateLegacyDataIfNeeded(newDataHome, legacyDataHome) {
         appLog.info('[YaCy] Migrating legacy data:');
         appLog.info('[YaCy]   from', legacyDataHome);
         appLog.info('[YaCy]   to  ', newDataHome);
-        copyDirRecursive(legacyDataHome, newDataHome);
-        appLog.info('[YaCy] Legacy data migration complete.');
+        // No size cap here, unlike the snapshot below: this is a
+        // one-way move of data that exists nowhere else, and skipping a
+        // file would lose it. Awaited because the backend opens the
+        // index on the very next line and must find it already in place.
+        const budget = await copyDirRecursive(legacyDataHome, newDataHome, { files: 0, bytes: 0, skipped: [] });
+        appLog.info('[YaCy] Legacy data migration complete.',
+            `${budget.files} file(s), ${(budget.bytes / 1048576).toFixed(1)} MB`);
     } catch (err) {
         appLog.warn('[YaCy] Legacy data migration failed (non-fatal):', err);
     }
 }
 
-// Take a one-shot backup of the DATA tree on first boot of each session so
-// the user has a recoverable snapshot. Backups go to <userData>/BACKUPS/
-// yacy-data-<timestamp>/. We keep only the most recent two to avoid filling
-// the disk — the index is huge, and one recovery point plus one safety
-// backup is plenty.
-function backupDataTree(dataHome) {
-    try {
-        if (!isTreeNonEmpty(dataHome)) return;
-        const userData = app.getPath('userData');
-        const backupRoot = path.join(userData, 'BACKUPS');
-        fs.mkdirSync(backupRoot, { recursive: true });
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const backupDir = path.join(backupRoot, 'yacy-data-' + stamp);
-        // Skip if a backup with this exact timestamp already exists (idempotent
-        // when the user re-launches within the same second).
-        if (fs.existsSync(backupDir)) return;
-        appLog.info('[YaCy] Snapshotting data tree to', backupDir);
-        copyDirRecursive(dataHome, backupDir);
-        // Best-effort prune: keep at most two most-recent backups.
-        const existing = fs.readdirSync(backupRoot)
-            .filter((n) => n.startsWith('yacy-data-'))
-            .map((n) => ({ name: n, mtime: fs.statSync(path.join(backupRoot, n)).mtimeMs }))
-            .sort((a, b) => b.mtime - a.mtime);
-        for (const old of existing.slice(2)) {
-            try {
-                fs.rmSync(path.join(backupRoot, old.name), { recursive: true, force: true });
-            } catch (_) { /* ignore */ }
-        }
-    } catch (err) {
-        // Backups are best-effort; never block startup if they fail.
-        appLog.warn('[YaCy] Data backup failed (non-fatal):', err);
+// Take a one-shot snapshot of the DATA tree on the first boot of each
+// session so the user has a recoverable point. Backups go to
+// <userData>/BACKUPS/yacy-data-<timestamp>/. We keep only the two most
+// recent to avoid filling the disk.
+//
+// Oversized files are skipped rather than copied (see
+// SNAPSHOT_MAX_FILE_BYTES), which is what keeps this affordable on an
+// index of any size: the snapshot ends up holding SETTINGS plus whatever
+// of HTCACHE fits, not a second copy of the database. The skip is logged
+// rather than silent, because "my backup has no index" is a surprise the
+// user should be able to account for.
+async function backupDataTree(dataHome) {
+    if (!isTreeNonEmpty(dataHome)) return;
+    const userData = app.getPath('userData');
+    const backupRoot = path.join(userData, 'BACKUPS');
+    fs.mkdirSync(backupRoot, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupDir = path.join(backupRoot, 'yacy-data-' + stamp);
+    // Skip if a backup with this exact timestamp already exists (idempotent
+    // when the user re-launches within the same second).
+    if (fs.existsSync(backupDir)) return;
+    appLog.info('[YaCy] Snapshotting data tree to', backupDir);
+    const budget = await copyDirRecursive(dataHome, backupDir, { files: 0, bytes: 0, skipped: [] });
+    for (const s of budget.skipped) {
+        appLog.info('[YaCy]   skipped', path.relative(dataHome, s.file),
+            `(${(s.bytes / 1048576).toFixed(1)} MB, ${s.reason})`);
+    }
+    appLog.info('[YaCy] Snapshot done:',
+        `${budget.files} file(s), ${(budget.bytes / 1048576).toFixed(1)} MB, ${budget.skipped.length} skipped`);
+    // Best-effort prune: keep at most two most-recent backups.
+    const existing = fs.readdirSync(backupRoot)
+        .filter((n) => n.startsWith('yacy-data-'))
+        .map((n) => ({ name: n, mtime: fs.statSync(path.join(backupRoot, n)).mtimeMs }))
+        .sort((a, b) => b.mtime - a.mtime);
+    for (const old of existing.slice(2)) {
+        try {
+            fs.rmSync(path.join(backupRoot, old.name), { recursive: true, force: true });
+        } catch (_) { /* ignore */ }
     }
 }
 
@@ -653,6 +718,12 @@ function createWindow(backendUrl) {
         if (/^https?:/i.test(url)) launchInBrowser(url);
         return { action: 'deny' };
     });
+    // Clear HTTP cache once per launch. The backend now sends index.html
+    // with no-store, but existing installs already have a stale entry from
+    // the previous maxAge=1d policy sitting in the WebView cache. Wiping it
+    // on startup guarantees the user sees the current build immediately
+    // after upgrading, without needing Cmd+Shift+R.
+    win.webContents.session.clearCache().catch(() => { /* non-fatal */ });
     win.loadURL(backendUrl);
     return win;
 }

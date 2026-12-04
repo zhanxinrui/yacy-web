@@ -1136,7 +1136,14 @@ async function handleIndexBrowser(req, res) {
     respondTemplate(req, res, 'IndexBrowser_p.html', so);
 }
 async function handleIndexBrowserXML(req, res) {
-    const urls = listUrls({ limit: 200 });
+    // Read raw rows, not listUrls(): the XML template below uses the snake_case
+    // column names (url_hash / content_length / last_modified / last_crawled),
+    // which listUrls renames to camelCase, and listUrls returns {rows, total}
+    // rather than an array -- so `urls.map` threw "urls.map is not a function".
+    // This mirrors the search branch of handleIndexBrowser, which also queries
+    // `urls` directly.
+    const db = getDB();
+    const urls = db.prepare('SELECT * FROM urls ORDER BY id DESC LIMIT 200').all();
     const items = urls.map(u => `<url>
   <hash>${u.url_hash}</hash>
   <loc>${escapeXml(u.url)}</loc>
@@ -1186,8 +1193,8 @@ async function handleIndexDeletion(req, res) {
 }
 async function handleIndexFederated(req, res) { respondTemplate(req, res, 'IndexFederated_p.html', newSO()); }
 async function handleIndexExport(req, res) {
-    const urls = listUrls({ limit: 10000 });
-    res.json({ urls: urls.map(u => ({ url: u.url, title: u.title, description: u.description, content: u.description })) });
+    const { rows } = listUrls({ limit: 10000 });
+    res.json({ urls: rows.map(u => ({ url: u.url, title: u.title, description: u.description, content: u.description })) });
 }
 async function handleIndexExportImportSolr(req, res) { respondTemplate(req, res, 'IndexExportImportSolr_p.html', newSO()); }
 async function handleIndexImportWarc(req, res) { respondTemplate(req, res, 'IndexImportWarc_p.html', newSO()); }

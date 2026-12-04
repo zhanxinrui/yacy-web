@@ -13,11 +13,22 @@ import { getSolrAPI } from '../solr/solrApi.js';
 import { getMCPServer } from '../mcp/mcpServer.js';
 import { TOOLS as MCP_TOOLS } from '../mcp/mcpServer.js';
 import { getServerSwitch } from '../core/serverSwitch.js';
-import { urlStats, listUrls, deleteUrl, getUrl, findDuplicateGroups, mergeDuplicates, dedupAll, hashUrl } from '../db/urlStore.js';
+import { urlStats, listUrls, deleteUrl, getUrl, findDuplicateGroups, mergeDuplicates, dedupAll } from '../db/urlStore.js';
 import { indexStats, clearAllIndex } from '../db/wordIndex.js';
 import { buildPrompt, answerWithRAG, buildRAGContext, getLLMConfig, listLLMModels } from '../ai/llmTools.js';
 import { listMessages, messageStats, createMessage } from '../data/MessageBoard.js';
 import { stats as blStats, listEntries as blList, addEntry as blAdd, removeEntry as blRemove } from '../data/Blacklist.js';
+import {
+    listCidrs as ipblList,
+    countCidrs as ipblCount,
+    addCidr as ipblAdd,
+    removeCidr as ipblRemove,
+    setCidrActivated as ipblSetActivated,
+    resolveHost as ipblResolve,
+    findIpRule as ipblFindRule,
+    ruleHits as ipblRuleHits
+} from '../data/ipBlacklist.js';
+import { parsePortSpec, MAX_SCAN_PORTS } from '../crawler/scanSafety.js';
 import { addBookmark, removeBookmark, clearBookmarks, listBookmarks, searchBookmarks } from '../data/BookmarksDB.js';
 import { listCounters, getEventLog, eventLog, getDB, recordSearchQuery, topSearchQueries } from '../db/database.js';
 import { proxyURL } from '../proxy/urlProxy.js';
@@ -43,6 +54,155 @@ let _lastP2PSearch = {
     lastError: null,
     updatedAt: 0
 };
+
+// ---- IP overview helpers ----
+// One range table, two consumers. The classification was previously written
+// three times -- SQL LIKE exclusions, _isPrivateIp, and the frontend's
+// segment colouring -- and they disagreed: SQL excluded loopback only, JS
+// matched CGNAT as a bare `startsWith('fc')`, and the frontend knew RFC1918
+// but not CGNAT or 0.0.0.0/8. A site shown under "public" that is actually
+// CGNAT, or a chart bar coloured the wrong way, is exactly the quiet lie an
+// overview panel must not tell.
+//
+// Each entry is either a literal dotted prefix (matched as `p.` in JS, as
+// `'p.%'`/`'p'` in SQL) or an octet range on a given first octet. The SQL
+// half is generated from the same data, so a new range cannot be added to
+// one side and forgotten in the other.
+//
+// Exported for scripts/verify-ip-overview.js, which asserts the SQL and the
+// JS halves agree. They are internal to this file otherwise.
+export const PRIVATE_RANGES = [
+    { prefixes: ['10', '127', '169.254', '192.168', '0'] },
+    { first: 172, lo: 16, hi: 31 },        // 172.16.0.0/12
+    { first: 100, lo: 64, hi: 127 }        // 100.64.0.0/10 (CGNAT)
+];
+const PRIVATE_V6 = ['::1', 'fc', 'fd', 'fe80:'];
+
+export function _ipToSlash24(ip) {
+    if (typeof ip !== 'string') return null;
+    const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return null;
+    // All four octets are range-checked, not just the first three. The
+    // rollup only names the segment after the first three, so a bare
+    // slice(1, 4) would happily file 1.2.3.256 under "1.2.3" — and a
+    // malformed address in a network chart is worse than a missing one,
+    // because it looks like a real /24 you have touched.
+    const [a, b, c, d] = m.slice(1, 5).map(Number);
+    if ([a, b, c, d].some((n) => n > 255)) return null;
+    return `${a}.${b}.${c}`;
+}
+
+export function _isPrivateIp(ip) {
+    if (typeof ip !== 'string' || !ip) return false;
+    const lower = ip.toLowerCase();
+    // Any v6 form carries a colon; none of them can collide with a dotted
+    // quad, so the v6 test is a separate branch rather than a prefix race.
+    if (lower.includes(':')) {
+        // Node reports an IPv4 peer on a dual-stack socket as ::ffff:a.b.c.d,
+        // so a mapped v4 must be classified by its v4 rules, not dropped into
+        // the v6 prefix list (which would call every mapped public address
+        // non-local and every mapped private one non-local too).
+        const mapped = lower.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+        if (mapped) return _isPrivateIp(mapped[1]);
+        return PRIVATE_V6.some((p) => lower === p || lower.startsWith(p));
+    }
+    for (const r of PRIVATE_RANGES) {
+        if (r.prefixes && r.prefixes.some((p) => lower === p || lower.startsWith(`${p}.`))) return true;
+        if (r.first !== undefined) {
+            const m = lower.match(/^(\d{1,3})\.(\d{1,3})\./);
+            if (m && Number(m[1]) === r.first) {
+                const second = Number(m[2]);
+                if (second >= r.lo && second <= r.hi) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The same table as SQLite predicates: one disjunct per range, OR-joined and
+// then negated as a group. Joining the disjuncts with AND NOT instead would
+// build `NOT a AND NOT b AND ...`, which is only true for an address in
+// *every* range at once -- i.e. nothing is ever excluded and the filter is
+// silently inert. Prefix entries need no enumeration; an octet range expands
+// to one LIKE per value, which is what previously went wrong by hand (only
+// 172.16-19 and 172.30-31 were written out, and CGNAT stopped at 100.6x, so
+// 172.20-29 and 100.70-127 leaked).
+export function _privateSqlPredicate(column) {
+    const parts = [];
+    for (const r of PRIVATE_RANGES) {
+        if (r.prefixes) {
+            for (const p of r.prefixes) parts.push(`${column} = '${p}' OR ${column} LIKE '${p}.%'`);
+        } else {
+            for (let v = r.lo; v <= r.hi; v++) parts.push(`${column} LIKE '${r.first}.${v}.%'`);
+        }
+    }
+    return parts.join(' OR ');
+}
+
+// Applied to the sites query. Private rows are excluded in SQL rather than
+// in JS after the LIMIT, because grouping happens under the LIMIT: filtering
+// afterwards would silently shrink the public table to whatever the private
+// sites happened to sort first.
+//
+// The predicate is one bracketed NOT over the OR-list of ranges. Written as
+// `AND (NOT (a OR b OR ...))` rather than `AND NOT (...)` so the whole thing
+// is a single parenthesised operand: a bare `AND NOT (a OR b)` spliced after
+// other AND-ed conditions invites an edit that appends ` OR ...` at the end,
+// and OR binds looser than AND -- that would re-admit rows the earlier
+// conditions rejected. NULL/empty host_ip is already excluded upstream, so
+// nothing here needs to re-admit it.
+export const PUBLIC_IP_WHERE = `AND (NOT (${_privateSqlPredicate('host_ip')}))`;
+
+// Segment rollup: /24 for IPv4, computed in JS because SQLite lacks portable
+// CIDR math. `count` is distinct addresses in the segment and `hosts` is site
+// rows reached through them.
+//
+// Three things this had wrong before, all of which inflated the one number an
+// operator reads as "how much of the network did we touch":
+//   * lan_hosts is keyed on (ip, port), so a device answering on four ports
+//     counted as four addresses.
+//   * an address present in both the site table and the inventory was counted
+//     by both passes.
+//   * `hosts` was summed per inventory row, double-adding a public IP that
+//     also appears locally.
+// Addresses are therefore collected per segment in a shared set and counted
+// once; site rows only come from the sites grouping. Exported so the verify
+// script exercises this exact fold rather than a fourth hand copy that would
+// agree with itself and disagree with the app.
+export function rollupSegments(publicRows, lanHosts) {
+    const segMap = new Map();
+    const segIps = new Map();
+    const noteSeg = (ip, isLan) => {
+        const seg = _ipToSlash24(ip);
+        if (!seg) return null;
+        let cur = segMap.get(seg);
+        if (!cur) {
+            cur = { cidr: seg, kind: isLan ? 'lan' : 'public', count: 0, hosts: 0 };
+            segMap.set(seg, cur);
+            segIps.set(seg, new Set());
+        }
+        // The inventory is authoritative about locality: a segment it covers
+        // is local even if a site happened to resolve there.
+        if (isLan) cur.kind = 'lan';
+        return cur;
+    };
+    for (const r of publicRows) {
+        const cur = noteSeg(r.ip, _isPrivateIp(r.ip));
+        if (!cur) continue;
+        const ips = segIps.get(cur.cidr);
+        if (!ips.has(r.ip)) { ips.add(r.ip); cur.count += 1; }
+        cur.hosts += r.hostsCount;
+    }
+    for (const h of lanHosts) {
+        const cur = noteSeg(h.ip, true);
+        if (!cur) continue;
+        const ips = segIps.get(cur.cidr);
+        if (!ips.has(h.ip)) { ips.add(h.ip); cur.count += 1; }
+    }
+    return [...segMap.values()]
+        .sort((a, b) => (b.count - a.count) || (b.hosts - a.hosts))
+        .slice(0, 20);
+}
 
 export function setupApiRoutes(app) {
     const sb = getServerSwitch();
@@ -499,6 +659,143 @@ export function setupApiRoutes(app) {
         });
     });
     app.get('/api/crawl/stats', (req, res) => res.json(getCrawlManager().crawlStats()));
+
+    // ---- IP overview ----
+    // Aggregates the host_ip column captured at fetch time (sites) with
+    // the LAN host inventory (lan_hosts), and rolls addresses up by /24
+    // so the operator can see at a glance which segments the crawler is
+    // actually touching. Declared before /api/crawl/:id so Express does
+    // not try to parseInt('ip-overview').
+    //
+    // 30s TTL: the underlying queries scan the sites table (40K+ rows)
+    // and group by host_ip; the data only moves as fast as the crawler
+    // resolves new hosts, so a longer cache is invisible to the user and
+    // takes the repeated full-table grouping off the hot path entirely.
+    const _ipOverviewCache = { at: 0, hosts: true, data: null };
+    app.get('/api/crawl/ip-overview', (req, res) => {
+        try {
+            const now = Date.now();
+            // The per-IP host list is the one expensive part of this query:
+            // GROUP_CONCAT over a 40K-row grouping is pure memory churn, and
+            // the UI only ever reads it for the visible host-list column. The
+            // periodic background poll passes ?hosts=0 to skip it (the panel
+            // keeps the names from its last full load); an on-demand refresh
+            // still pays for them.
+            const wantHosts = req.query?.hosts !== '0';
+            // now >= at: a backwards clock step makes the age negative, and a
+            // negative age is under any TTL, which would pin this snapshot
+            // forever instead of for 30s. The cache also answers only when the
+            // stored shape matches the requested one, so a host-less poll
+            // never serves a host-less snapshot to an on-demand refresh.
+            if (now >= _ipOverviewCache.at && _ipOverviewCache.hosts === wantHosts && now - _ipOverviewCache.at < 30000) {
+                return res.json(_ipOverviewCache.data);
+            }
+            const db = getDB();
+            const limit = Math.max(1, Math.min(500, parseInt(req.query?.limit, 10) || 200));
+            // Totals over the whole sites table.
+            const totals = db.prepare(`
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN host_ip IS NOT NULL AND host_ip <> '' THEN 1 ELSE 0 END) AS withIp,
+                    SUM(CASE WHEN host_ip IS NULL OR host_ip = '' THEN 1 ELSE 0 END) AS withoutIp
+                FROM sites
+            `).get() || {};
+            // Public IPs: group sites by host_ip, list the hosts behind
+            // each. Private ranges are excluded in SQL (see PUBLIC_IP_WHERE)
+            // so the LIMIT is spent on the rows this tab actually shows.
+            const publicRows = db.prepare(`
+                SELECT host_ip AS ip,
+                       COUNT(*) AS hostsCount,
+                       ${wantHosts ? "GROUP_CONCAT(host, '\n')" : "''"} AS hosts,
+                       SUM(pages_fetched) AS pagesFetched,
+                       MAX(last_seen) AS lastSeen
+                FROM sites
+                WHERE host_ip IS NOT NULL AND host_ip <> ''
+                  AND host_ip NOT LIKE '%:%'
+                  ${PUBLIC_IP_WHERE}
+                GROUP BY host_ip
+                ORDER BY hostsCount DESC, pagesFetched DESC
+                LIMIT ?
+            `).all(limit);
+            const publicIps = publicRows.map(r => ({
+                ip: r.ip,
+                hostsCount: r.hostsCount,
+                hosts: (r.hosts || '').split('\n').filter(Boolean).slice(0, 20),
+                pagesFetched: r.pagesFetched || 0,
+                lastSeen: r.lastSeen || null
+            }));
+            // LAN hosts: the inventory written by the LAN scanner. Joined
+            // against the IP blacklist so the UI can flag a segment the
+            // operator told us to skip.
+            let lanHosts = [];
+            try {
+                lanHosts = db.prepare(`
+                    SELECT ip, port, scheme, title, server, last_status AS lastStatus,
+                           latency_ms AS latencyMs, first_seen AS firstSeen, last_seen AS lastSeen
+                    FROM lan_hosts
+                    ORDER BY last_seen DESC
+                    LIMIT ?
+                `).all(limit).map(h => ({
+                    ...h,
+                    skippedByRule: ipblFindRule(h.ip)
+                }));
+            } catch (_) { /* lan_hosts may not exist yet */ }
+            // Segment rollup lives in rollupSegments (module scope) so the
+            // verify script exercises the same fold the app runs.
+            const bySegment = rollupSegments(publicRows, lanHosts);
+            // Distinct LAN addresses, for the same reason the totals below
+            // must not read "8" where six devices answered on eight ports.
+            const lanIpCount = new Set(lanHosts.map((h) => h.ip)).size;
+            const data = {
+                success: true,
+                totals: {
+                    sites: totals.total || 0,
+                    sitesWithIp: totals.withIp || 0,
+                    sitesWithoutIp: totals.withoutIp || 0,
+                    publicIps: publicIps.length,
+                    lanIps: lanIpCount
+                },
+                public: publicIps,
+                lan: lanHosts,
+                bySegment
+            };
+            _ipOverviewCache.at = now;
+            _ipOverviewCache.hosts = wantHosts;
+            _ipOverviewCache.data = data;
+            res.json(data);
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // Engine-level control. MUST be declared before `/api/crawl/:id`
+    // below, or Express matches it first with id='control', parseInt
+    // yields NaN and the caller gets a 404 that looks like a missing
+    // task instead of the engine state it asked for.
+    app.get('/api/crawl/control', (req, res) => {
+        res.json(getCrawlManager().engineControl());
+    });
+    app.post('/api/crawl/control/start', (req, res) => {
+        try {
+            res.json(getCrawlManager().startEngine());
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+    // abortInFlight defaults to true. That is the honest meaning of
+    // "stop": the frontier workers are aborted mid-request rather than
+    // drained, which is the only way a stop is immediate. Passing
+    // { abortInFlight: false } parks the engine without killing the
+    // pool — used by the shutdown path, not by the UI button.
+    app.post('/api/crawl/control/stop', (req, res) => {
+        try {
+            const abort = req.body?.abortInFlight !== false;
+            res.json(getCrawlManager().stopEngine({ abortInFlight: abort }));
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
     app.get('/api/crawl/:id', (req, res) => {
         const c = getCrawlManager().getCrawl(parseInt(req.params.id, 10));
         if (!c) return res.status(404).json({ error: 'not_found' });
@@ -543,17 +840,38 @@ export function setupApiRoutes(app) {
         eventLog('crawl.create', `Created crawl #${id} via API`);
         res.json({ crawlId: id, status: 'queued', url });
     });
+    // Per-crawl control. All five map the manager's { ok, error } result
+    // onto a real status code: a click on a task that was deleted in
+    // another tab used to UPDATE zero rows and answer { success: true }.
     app.post('/api/crawl/:id/pause', (req, res) => {
-        getCrawlManager().pauseCrawl(parseInt(req.params.id, 10));
-        res.json({ success: true });
+        const r = getCrawlManager().pauseCrawl(parseInt(req.params.id, 10));
+        if (!r.ok) return res.status(404).json({ error: r.error });
+        res.json({ success: true, ...r });
     });
     app.post('/api/crawl/:id/resume', (req, res) => {
-        getCrawlManager().resumeCrawl(parseInt(req.params.id, 10));
-        res.json({ success: true });
+        const r = getCrawlManager().resumeCrawl(parseInt(req.params.id, 10));
+        if (!r.ok) return res.status(404).json({ error: r.error });
+        res.json({ success: true, ...r });
+    });
+    app.post('/api/crawl/:id/stop', (req, res) => {
+        const r = getCrawlManager().stopCrawl(parseInt(req.params.id, 10));
+        if (!r.ok) return res.status(404).json({ error: r.error });
+        res.json({ success: true, ...r });
+    });
+    // ?retryFailed=1 also lifts the failed rows, turning a re-run into
+    // a re-run-and-retry. Off by default: restarting a task against a
+    // host that is hard-down would otherwise burn the backoff budget
+    // again for no reason.
+    app.post('/api/crawl/:id/restart', (req, res) => {
+        const retryFailed = req.query.retryFailed === '1' || req.body?.retryFailed === true;
+        const r = getCrawlManager().restartCrawl(parseInt(req.params.id, 10), { retryFailed });
+        if (!r.ok) return res.status(404).json({ error: r.error });
+        res.json({ success: true, ...r });
     });
     app.delete('/api/crawl/:id', (req, res) => {
-        getCrawlManager().deleteCrawl(parseInt(req.params.id, 10));
-        res.json({ success: true });
+        const r = getCrawlManager().deleteCrawl(parseInt(req.params.id, 10));
+        if (!r.ok) return res.status(404).json({ error: r.error });
+        res.json({ success: true, ...r });
     });
 
     // Reset every failed queue row back to pending so the worker
@@ -646,6 +964,184 @@ export function setupApiRoutes(app) {
         }
     });
 
+    // ---- Site registry (the scheduling unit, Phase 1) ----
+    // The crawler no longer treats a URL as the unit of fairness; a site
+    // is. Every host ever enqueued is a row here, and the scheduler gives
+    // each one a page budget per round. This endpoint exists so the user
+    // can see that budget at work instead of inferring it from a crawl
+    // that looks slow.
+    //
+    // GET /api/autodiscovery/sites?limit=100&offset=0&sort=starved
+    //   sort: starved (default) | recent | fetched | host
+    //
+    // 5s TTL cache keyed by (limit, offset, sort). The sites table has
+    // 40K+ rows and the query does a full scan + sort; under active
+    // crawling it competes with frontier worker writes for the SQLite
+    // write lock and can take 7s. The UI polls this every 30s but the
+    // crawl console also hits it on every section switch, so a short
+    // cache absorbs the burst without making the table feel stale.
+    const _sitesCache = new Map();
+    app.get('/api/autodiscovery/sites', async (req, res) => {
+        try {
+            const limit = Math.max(1, Math.min(1000, parseInt(req.query?.limit, 10) || 100));
+            const offset = Math.max(0, parseInt(req.query?.offset, 10) || 0);
+            const sort = String(req.query?.sort || 'starved');
+            const key = `${limit}|${offset}|${sort}`;
+            const now = Date.now();
+            const hit = _sitesCache.get(key);
+            // now >= at: see the ip-overview guard. A negative age would make
+            // this entry immortal for that one key, so a client that paged
+            // once would never see refreshed site rows again.
+            if (hit && now >= hit.at && now - hit.at < 5000) {
+                return res.json(hit.data);
+            }
+            const { getFrontier } = await import('../crawler/Frontier.js');
+            const frontier = getFrontier();
+            const rows = frontier.listSites({ limit, offset, sort });
+            // Never let the site table look like a stall: send the
+            // round number and the budget next to the rows so a client
+            // can render "throttled this round" instead of "not working".
+            const data = {
+                success: true,
+                limit,
+                offset,
+                sort,
+                round: typeof frontier.siteRound === 'function' ? frontier.siteRound() : 0,
+                stats: frontier.siteStats(),
+                sites: rows
+            };
+            // Evict oldest entries if the map grows unbounded (a client
+            // cycling through many pages).
+            if (_sitesCache.size > 32) {
+                const oldest = [..._sitesCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+                if (oldest) _sitesCache.delete(oldest[0]);
+            }
+            _sitesCache.set(key, { at: now, data });
+            res.json(data);
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // ---- Bulk helpers for the site scheduling table ----
+    // The table pages 50 rows at a time and a "crawl these" gesture spans
+    // pages, so both bulk endpoints take the same two shapes: { host } for
+    // the single-row buttons and { hosts: [...] } for the selection. One
+    // handler serves both, which is why the response is always the array
+    // form -- a client would otherwise have to know which shape it sent to
+    // know where to read the count from.
+    const BULK_MAX_HOSTS = 500;
+    // Per-site re-arm cap for the bulk path only. One site in one request is
+    // uncapped on purpose (see Frontier.crawlSiteNow), but fifty of them
+    // share a single SQLite write lock: without a cap a couple of 200k-row
+    // hosts would keep the request open long enough for the HTTP client to
+    // give up, and the work would still be running. A capped batch is not a
+    // lossy batch -- pressing the button again picks up where this one
+    // stopped, which is what aggregate.capped reports.
+    const BULK_REARM_LIMIT = 2000;
+
+    /** Normalise { host } | { hosts } into a deduped list, or null if too big. */
+    function _siteHostList(body) {
+        const raw = Array.isArray(body.hosts)
+            ? body.hosts
+            : (body.host ? [body.host] : []);
+        const seen = new Set();
+        const out = [];
+        for (const h of raw) {
+            const s = String(h == null ? '' : h).trim();
+            if (!s || seen.has(s)) continue;
+            seen.add(s);
+            out.push(s);
+        }
+        return out;
+    }
+
+    /** Roll per-host results up into the numbers the UI reports. */
+    function _siteAggregate(results) {
+        return {
+            sites: results.length,
+            ok: results.filter((r) => !r.error).length,
+            failed: results.filter((r) => r.error).length,
+            rearmed: results.reduce((a, r) => a + (r.rearmed || 0), 0),
+            capped: results.filter((r) => r.capped).length,
+            errors: results.filter((r) => r.error).map((r) => r.error)
+        };
+    }
+
+    // POST /api/autodiscovery/sites/reset  { host } | { hosts: [...] }
+    // Clears one site's spent budget and starvation count by hand. The
+    // escape hatch for "I know that site is the one I care about right
+    // now" — without it, a throttled site can only wait out the round.
+    app.post('/api/autodiscovery/sites/reset', async (req, res) => {
+        try {
+            const hosts = _siteHostList(req.body || {});
+            if (!hosts.length) return res.status(400).json({ error: 'host required' });
+            if (hosts.length > BULK_MAX_HOSTS) {
+                return res.status(400).json({ error: `at most ${BULK_MAX_HOSTS} sites per request` });
+            }
+            const { getFrontier } = await import('../crawler/Frontier.js');
+            const frontier = getFrontier();
+            const results = hosts.map((h) => {
+                const ok = frontier.resetSite(h);
+                return ok ? { host: h, reset: true } : { host: h, error: `unknown site: ${h}` };
+            });
+            const aggregate = _siteAggregate(results);
+            eventLog('autodiscovery.sites.reset',
+                hosts.length === 1
+                    ? `Site budget reset for ${hosts[0]}`
+                    : `Site budgets reset for ${aggregate.ok} site(s)`);
+            if (!aggregate.ok) {
+                return res.status(404).json({ error: aggregate.errors[0], results, aggregate, stats: frontier.siteStats() });
+            }
+            res.json({ success: true, results, aggregate, stats: frontier.siteStats() });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // POST /api/autodiscovery/sites/crawl  { host } | { hosts: [...] }
+    // "Crawl this site now" -- as opposed to sites/reset, which only
+    // hands the budget back and then waits for the next scheduler pass
+    // to notice. Which of the three underlying operations is needed
+    // depends on what the frontier already knows about the host
+    // (throttled / never crawled / already finished), which is why the
+    // decision lives in Frontier.crawlSiteNow rather than here: a client
+    // stitching the three calls together could clear a site's budget and
+    // then fail to queue anything for it to spend.
+    app.post('/api/autodiscovery/sites/crawl', async (req, res) => {
+        try {
+            const hosts = _siteHostList(req.body || {});
+            if (!hosts.length) return res.status(400).json({ error: 'host required' });
+            if (hosts.length > BULK_MAX_HOSTS) {
+                return res.status(400).json({ error: `at most ${BULK_MAX_HOSTS} sites per request` });
+            }
+            const { getFrontier } = await import('../crawler/Frontier.js');
+            const frontier = getFrontier();
+            const bulk = hosts.length > 1;
+            const results = hosts.map((h) => ({
+                host: h,
+                ...frontier.crawlSiteNow(h, bulk ? { rearmLimit: BULK_REARM_LIMIT } : {})
+            }));
+            const aggregate = _siteAggregate(results);
+            eventLog(
+                'autodiscovery.sites.crawl',
+                bulk
+                    ? `Manual crawl for ${aggregate.ok} site(s): ${aggregate.rearmed} URL(s) re-armed` +
+                      (aggregate.capped ? `, ${aggregate.capped} site(s) hit the per-site cap` : '')
+                    : `Manual crawl for ${hosts[0]}: ${results[0].rearmed || 0} URL(s) re-armed`
+            );
+            // Every requested site was unknown: there is no partial success
+            // to report, so this is the same 404 the single-site form has
+            // always returned.
+            if (!aggregate.ok) {
+                return res.status(404).json({ error: aggregate.errors[0], results, aggregate, stats: frontier.siteStats() });
+            }
+            res.json({ success: true, results, aggregate, stats: frontier.siteStats() });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
     // Manually trigger one auto-discovery tick. Useful when the user
     // adds a new sitemap root and wants to see results without waiting
     // for the 1-hour refresh interval.
@@ -655,7 +1151,10 @@ export function setupApiRoutes(app) {
             const sb = getServerSwitch();
             // Always read the *current* config so the manual tick honours
             // anything the user just saved via POST /api/autodiscovery/config.
+            // `force` is what keeps "Scan now" working while the scheduler is
+            // paused -- see the comment in runAutoDiscovery().
             const opts = {
+                force: true,
                 sitemapRoots: (sb.getConfig('autodiscovery.sitemapRoots', '') || '')
                     .split(',').map(s => s.trim()).filter(Boolean),
                 enableLan: sb.getConfig('autodiscovery.lanProbe', 'false') === 'true',
@@ -669,10 +1168,47 @@ export function setupApiRoutes(app) {
         }
     });
 
+    // ---- Auto-discovery scheduler pause / resume ----
+    // The scheduler runs every hour in the background. Operators need a
+    // way to halt it without quitting the app (e.g. during a network
+    // outage or when a scan is hitting an unintended range). Pause is
+    // softer than stop: the setInterval stays armed, resume is instant.
+    app.post('/api/autodiscovery/pause', async (req, res) => {
+        try {
+            const { pauseAutoDiscovery } = await import('../crawler/AutoDiscovery.js');
+            pauseAutoDiscovery();
+            eventLog('autodiscovery.pause', 'Auto-discovery scheduler paused by operator');
+            res.json({ success: true, paused: true });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    app.post('/api/autodiscovery/resume', async (req, res) => {
+        try {
+            const { resumeAutoDiscovery } = await import('../crawler/AutoDiscovery.js');
+            resumeAutoDiscovery();
+            eventLog('autodiscovery.resume', 'Auto-discovery scheduler resumed by operator');
+            res.json({ success: true, paused: false });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
     // ---- LAN probe (manual trigger, NOT subject to the 5-min throttle
-    //      that the auto-discovery tick is). Returns the full host list
-    //      plus the progress counters so the UI can both display what
-    //      was found and immediately queue a crawl.
+    //      that the auto-discovery tick is).
+    //
+    // Returns immediately and runs the pass in the background. It used to
+    // await the whole scan, which is minutes of work — 15 probe ports
+    // across a few thousand addresses at 64-way concurrency — so any real
+    // LAN outran the client's 60 s timeout. The request was cut off, the
+    // UI showed an error over a progress bar that was still moving, and
+    // clicking again just got "a scan is already in progress" with no way
+    // to see the result that was being produced anyway.
+    //
+    // Response: { started, skipped?, reason?, progress?, interfaces }.
+    // Once `started` is true the client polls GET /api/autodiscovery/status
+    // and reads `lan.result` when `lan.scanning` goes false.
     //
     // Body:
     //   { cidr?: number,        // host bits, default = first iface /24
@@ -680,27 +1216,58 @@ export function setupApiRoutes(app) {
     //     queue?: boolean }     // if true (default) enqueue hosts as crawl
     app.post('/api/autodiscovery/lan/scan', async (req, res) => {
         try {
-            // `getCrawlManager`, `getDB` and `hashUrl` come from their
-            // actual modules — they are NOT re-exported by AutoDiscovery.js
-            // even though it imports them internally. Destructuring them
-            // off the AutoDiscovery import used to silently give us `undefined`
-            // here, which surfaced as the user-visible
-            // `getCrawlManager is not a function` error after a scan finished.
-            const { scanLanOnly, listNetworkInterfaces } = await import('../crawler/AutoDiscovery.js');
+            const { startLanScan, listNetworkInterfaces, isLanScanAuthorized } = await import('../crawler/AutoDiscovery.js');
+
+            // Refuse before anything is launched. scanLanOnly() gates itself
+            // — that is the guard that covers the scheduler — but by then
+            // startLanScan() has already claimed its task slot and answered
+            // `started: true`, so without this check the client is told the
+            // scan began and then polls a progress object for a pass that
+            // refused to run. The human clicking the button needs the 403.
+            //
+            // A refused attempt is logged: someone trying to start a port
+            // scan on an unauthorised install is the event a compliance
+            // record exists to have.
+            if (!isLanScanAuthorized()) {
+                eventLog('lan.scan.refused',
+                    `LAN port probe refused (not authorised) by ${req.account?.username || 'api'}`,
+                    { operator: req.account?.username || 'api', authorized: false }
+                );
+                return res.status(403).json({
+                    error: 'scan_not_authorized',
+                    hint: 'Enable active LAN probing from the LAN panel with an explicit acknowledgement.'
+                });
+            }
 
             const body = req.body || {};
             const cidr = Number.isInteger(body.cidr) ? body.cidr : undefined;
             const prefixes = Array.isArray(body.prefixes) ? body.prefixes : undefined;
             const doQueue = body.queue !== false;
-
             const interfaces = listNetworkInterfaces();
-            const result = await scanLanOnly({ cidr, prefixes });
+            const operator = req.account?.username || 'api';
 
-            let crawlId = null;
-            if (doQueue && result.found && result.found.length) {
+            // Queueing happens here rather than in AutoDiscovery because
+            // it needs the crawl manager, and the scan is no longer on
+            // this request's critical path. Whatever this returns is
+            // merged into the progress object, so the polling client
+            // picks up the crawlId the same way it picks up `found`.
+            const launch = startLanScan({ cidr, prefixes, operator }, (result) => {
+                if (!doQueue || !result.found || !result.found.length) return null;
+
+                // No per-URL insert loop here, and there should not be one.
+                //
+                // Every discovered root is already enqueued into the global
+                // frontier by scanLanOnly itself (discoveredVia 'lan-scan',
+                // priority 45), and createCrawl() below writes its own seed row
+                // into crawl_queue *and* the frontier. This block used to add a
+                // third copy of the same URLs: a crawl_queue row per host, with
+                // no connection to the frontier rows the FrontierWorker pool
+                // actually drains. The two pipelines do not share scheduling,
+                // concurrency, politeness or retry state, so the crawl_queue
+                // half sat there as a phantom "pending" count in the UI while
+                // nothing was ever going to fetch it through that path.
                 const manager = getCrawlManager();
-                const db = getDB();
-                crawlId = manager.createCrawl({
+                const crawlId = manager.createCrawl({
                     name: `lan-scan-${new Date().toISOString().slice(0, 16)}`,
                     baseUrl: result.found[0].url,
                     depth: 2,
@@ -711,26 +1278,59 @@ export function setupApiRoutes(app) {
                     allowPrivateHosts: true,
                     initiator: 'autodiscovery'
                 });
-                for (const h of result.found) {
-                    try {
-                        const hash = hashUrl(h.url);
-                        const exists = db.prepare('SELECT 1 FROM urls WHERE url_hash = ?').get(hash);
-                        if (exists) continue;
-                        db.prepare(`
-                            INSERT INTO crawl_queue(crawl_id, url, url_hash, depth, status, discovered_at, updated_at)
-                            VALUES (?, ?, ?, 0, 'pending', ?, ?)
-                        `).run(crawlId, h.url, hash, Date.now(), Date.now());
-                    } catch (_) { /* dup */ }
-                }
                 eventLog('autodiscovery.lan.manual',
                     `LAN scan queued ${result.found.length} hosts as crawl #${crawlId}`);
-            }
-            res.json({
-                success: true,
-                crawlId,
-                interfaces,
-                ...result
+                return { crawlId };
             });
+
+            res.json({ success: true, ...launch, interfaces });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // ---- LAN probe authorisation ----
+    //
+    // Active port probing is the one crawler feature that looks like an
+    // attack to the network being probed, so it ships off and a person has
+    // to turn it on deliberately. These routes are the only way to change
+    // that flag, and all three of them are recorded.
+    //
+    // `confirm: true` is required on the grant and is not decorative: the UI
+    // puts the acknowledgement text behind a checkbox and sends the flag,
+    // so a stray POST (a CSRF hit, a script replaying a saved request)
+    // cannot authorise a scan by itself. Revocation needs no such guard --
+    // the failure mode it prevents is being stuck unable to turn it off.
+    app.get('/api/lan/safety', async (req, res) => {
+        try {
+            const { getLanSafetyState } = await import('../crawler/AutoDiscovery.js');
+            res.json(getLanSafetyState());
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    app.post('/api/lan/safety/authorize', async (req, res) => {
+        try {
+            if (req.body?.confirm !== true) {
+                return res.status(400).json({
+                    error: 'confirm_required',
+                    hint: 'send { confirm: true } to acknowledge that active LAN probing will touch every host in range'
+                });
+            }
+            const { setLanScanAuthorized } = await import('../crawler/AutoDiscovery.js');
+            const operator = req.account?.username || 'api';
+            res.json({ success: true, ...setLanScanAuthorized(true, operator) });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    app.delete('/api/lan/safety/authorize', async (req, res) => {
+        try {
+            const { setLanScanAuthorized } = await import('../crawler/AutoDiscovery.js');
+            const operator = req.account?.username || 'api';
+            res.json({ success: true, ...setLanScanAuthorized(false, operator) });
         } catch (e) {
             res.status(500).json({ error: e.message });
         }
@@ -740,8 +1340,11 @@ export function setupApiRoutes(app) {
     // ServerSwitch / yacy.conf flow so the settings are visible in the
     // config page and survive a restart.
     app.post('/api/autodiscovery/config', (req, res) => {
-        const { sitemapRoots, lanProbe, recrawl, enabled, lanProbeAdvanced } = req.body || {};
+        const { sitemapRoots, lanProbe, recrawl, enabled, lanProbeAdvanced, explore } = req.body || {};
         const sb = getServerSwitch();
+        // Things that were accepted but not stored as asked. A 2xx response
+        // with a note beats a 2xx that implies nothing went wrong.
+        const warnings = [];
         try {
             if (typeof sitemapRoots === 'string') {
                 sb.setConfig('autodiscovery.sitemapRoots', sitemapRoots);
@@ -772,11 +1375,80 @@ export function setupApiRoutes(app) {
                     sb.setConfig('autodiscovery.lanProbe.maxPagesPerHost', String(Math.max(1, Math.min(100000, Math.floor(lanProbeAdvanced.maxPagesPerHost)))));
                 }
                 if (typeof lanProbeAdvanced.ports === 'string') {
-                    sb.setConfig('autodiscovery.lanProbe.ports', lanProbeAdvanced.ports);
+                    // Validated before it is stored, not on read. The old
+                    // path wrote whatever string arrived straight into
+                    // yacy.conf, so "8080-8090" survived as text and then
+                    // parseInt turned it into a single port 8080 at probe
+                    // time -- a user who asked for a range got one port and
+                    // no indication. Over the ceiling is a 400 rather than a
+                    // silent truncation, because a truncated list reports
+                    // "nothing found" for the ports it never tried.
+                    //
+                    // Empty after trimming is accepted and means "no custom
+                    // ports", which is how the UI clears the field; the
+                    // scanner falls back to its default set for that.
+                    const parsed = parsePortSpec(lanProbeAdvanced.ports);
+                    if (!parsed.ok) {
+                        return res.status(400).json({
+                            error: parsed.error,
+                            maxPorts: MAX_SCAN_PORTS
+                        });
+                    }
+                    // Stored expanded and deduplicated rather than as typed,
+                    // so what yacy.conf says is what the probe list will be.
+                    sb.setConfig('autodiscovery.lanProbe.ports', parsed.ports.join(','));
+                    // Illegal tokens do not fail the save -- "80, 443, ssh"
+                    // is a person's shorthand and the two real ports are what
+                    // they meant -- but they must come back in the response.
+                    // Dropped quietly, the saved field reads as though it
+                    // holds what was typed and the next "why didn't it try
+                    // that port" has no answer.
+                    if (parsed.rejected.length) {
+                        warnings.push(`${parsed.rejected.length} port specification(s) ignored: ${parsed.rejected.map(r => `${r.token} (${r.reason})`).join(', ')}`);
+                    }
+                }
+            }
+            // The explore block is the site scheduler and the discovery
+            // channels, all under autodiscovery.explore.*. Grouped as an
+            // object so the frontend has one place to send them from; the
+            // booleans and the numbers are split here because yacy.conf
+            // stores everything as strings.
+            //
+            // Numeric keys are clamped to a sane range on the way in.
+            // siteBudgetMature=0 in particular would be a self-inflicted
+            // permanent stall (every site throttled from its first page),
+            // and a caller sending a raw body value should not be able to
+            // wedge the scheduler that way.
+            if (explore && typeof explore === 'object') {
+                const boolExploreKeys = ['enabled', 'mdns', 'crossHostSeed', 'incrementalLan'];
+                for (const k of boolExploreKeys) {
+                    if (typeof explore[k] === 'boolean') {
+                        sb.setConfig(`autodiscovery.explore.${k}`, explore[k] ? 'true' : 'false');
+                    }
+                }
+                const numExploreKeys = {
+                    siteBudgetNew: [1, 100000],
+                    siteBudgetMature: [1, 1000000],
+                    roundMs: [30000, 86400000],
+                    starvationBoost: [0, 1000],
+                    crossHostLinksPerPage: [1, 10000],
+                    lanAdvancedBatch: [1, 1000],
+                    knownHostLimit: [1, 10000],
+                    // Floor is 1000, not 1, and deliberately not 0: a cap
+                    // of 0 means "no cap", which is what produced an 83M
+                    // row queue in the first place. An operator who really
+                    // wants that edits yacy.conf; it should not be one
+                    // request body away.
+                    maxPendingUrls: [1000, 50000000]
+                };
+                for (const [k, [lo, hi]] of Object.entries(numExploreKeys)) {
+                    if (typeof explore[k] === 'number' && Number.isFinite(explore[k])) {
+                        sb.setConfig(`autodiscovery.explore.${k}`, String(Math.max(lo, Math.min(hi, Math.floor(explore[k])))));
+                    }
                 }
             }
             sb.config.save?.();
-            res.json({ success: true });
+            res.json({ success: true, warnings });
         } catch (e) {
             res.status(500).json({ error: e.message });
         }
@@ -1085,10 +1757,23 @@ export function setupApiRoutes(app) {
             const db = getDB();
             const seg = db.prepare('SELECT * FROM lan_segments WHERE id = ?').get(id);
             if (!seg) return res.status(404).json({ error: 'not_found' });
-            const { scanLanOnly } = await import('../crawler/AutoDiscovery.js');
+            const { scanLanOnly, isLanScanAuthorized } = await import('../crawler/AutoDiscovery.js');
+            // Same gate as POST /api/autodiscovery/lan/scan, and the reason
+            // it has to be repeated here is that this is a second entrance
+            // to the same probe. scanLanOnly refuses on its own, but this
+            // handler answers `scan_started` without looking at what came
+            // back -- so unauthorised, the UI is told a scan started, sees a
+            // progress bar that never moves, and has no way to learn the
+            // request was declined.
+            if (!isLanScanAuthorized()) {
+                return res.status(403).json({
+                    error: 'scan_not_authorized',
+                    hint: 'Enable active LAN probing from the LAN panel with an explicit acknowledgement.'
+                });
+            }
             // Fire-and-forget: the scan runs in the background and the
             // UI polls /api/autodiscovery/status for progress.
-            scanLanOnly({ segments: [seg] }).catch(e => {
+            scanLanOnly({ segments: [seg], operator: req.account?.username || 'api' }).catch(e => {
                 ConcurrentLog.warn('LANSEG', `Manual scan of ${seg.prefix}/${seg.cidr} failed: ${e.message}`);
             });
             res.json({ success: true, message: 'scan_started' });
@@ -1450,6 +2135,143 @@ ${items}
     app.delete('/api/blacklist', (req, res) => {
         blRemove(req.body.category, req.body.urlPattern);
         res.json({ success: true });
+    });
+
+    // ---- IP range deny list ----
+    //
+    // A separate resource from the URL-pattern list above, because the two
+    // answer different questions ("is this destination address in a range"
+    // vs "does this URL match a pattern") and a caller needs to know which
+    // one refused it. The crawler consults both; see Frontier.enqueue().
+    //
+    // No collision today: '/ip/resolve' is POST and ':id' is PATCH, so
+    // Express's method routing keeps them apart regardless of order. The
+    // order is still worth keeping, because Express matches within a method
+    // in registration order -- the day a GET or POST '/ip/:id' is added,
+    // "/resolve" would be captured as an id, and that failure surfaces
+    // only when someone clicks the one button that calls it.
+    app.get('/api/blacklist/ip', async (req, res) => {
+        const limit = Math.min(2000, Math.max(1, parseInt(req.query.limit, 10) || 500));
+        const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+        const activatedOnly = req.query.activated === 'true';
+        // Deny counts collected by the crawler this process run, so the UI
+        // can show that a rule is doing something rather than asking the
+        // user to trust it. Best-effort: the rule list is the reason for
+        // the request and must not fail because a stats query did.
+        let hits = null;
+        try {
+            const { getFrontier } = await import('../crawler/Frontier.js');
+            hits = getFrontier().stats().denyList;
+        } catch (_) { /* leave null; the UI shows "no data" */ }
+        res.json({
+            entries: ipblList({ limit, offset, activatedOnly }),
+            total: ipblCount(),
+            hits,
+            // Per-rule match counts, keyed by id as a string because that is
+            // what survives a JSON round trip into an object key. The totals
+            // above cannot answer "is THIS row doing anything", which is the
+            // question a deny list is judged on.
+            ruleHits: ipblRuleHits()
+        });
+    });
+
+    // Accepts one range or a list, because "paste the block list I got
+    // from abuse@" is the common shape and making it one request per line
+    // turns a partial failure into N dialogs. Each line is reported on its
+    // own: one typo in forty pasted ranges must not lose the other
+    // thirty-nine.
+    app.post('/api/blacklist/ip', (req, res) => {
+        const body = req.body;
+        // {items: [...]} is the documented shape; a bare array is accepted
+        // too because that is what a client posts when it forgets the
+        // wrapper, and treating it as one malformed entry would throw away
+        // the whole paste.
+        const raw = Array.isArray(body?.items) ? body.items
+            : Array.isArray(body) ? body
+            : [body?.cidr ?? body];
+        const added = [];
+        const updated = [];
+        const errors = [];
+        for (const item of raw) {
+            const cidr = typeof item === 'string' ? item : item?.cidr;
+            const description = typeof item === 'string' ? null : (item?.description ?? null);
+            const r = ipblAdd(cidr, {
+                description,
+                source: (typeof item === 'string' ? null : item?.source) || 'manual'
+            });
+            if (!r.ok) errors.push({ input: String(cidr == null ? '' : cidr), error: r.error });
+            else if (r.created) added.push(r.cidr);
+            else updated.push(r.cidr);
+        }
+        if (added.length || updated.length) {
+            eventLog('blacklist.ip.add', `${added.length} new / ${updated.length} existing: ${[...added, ...updated].slice(0, 20).join(', ')}`);
+        }
+        // 400 only when NOTHING landed. A batch with three typos in forty
+        // good lines is a success with a report, not a failure that
+        // discards the forty.
+        if (!added.length && !updated.length && errors.length) {
+            return res.status(400).json({ error: 'no_valid_cidr', added, updated, errors });
+        }
+        res.json({ success: true, added, updated, errors });
+    });
+
+    // id or CIDR, matching removeCidr()'s own tolerance: the UI has the id
+    // but a user pasting a range to unblock it only has the CIDR.
+    app.delete('/api/blacklist/ip', (req, res) => {
+        const target = req.body?.id ?? req.body?.cidr ?? req.query.id ?? req.query.cidr;
+        if (target == null || target === '') return res.status(400).json({ error: 'id or cidr required' });
+        const r = ipblRemove(target);
+        if (!r.ok) return res.status(400).json({ error: r.error });
+        // 404 rather than a success with removed:0, so a click on a rule
+        // that was deleted in another tab does not look like it worked.
+        if (!r.removed) return res.status(404).json({ error: 'not_found' });
+        eventLog('blacklist.ip.remove', `Removed ${typeof target === 'string' ? target : `id ${target}`}`);
+        res.json({ success: true, removed: r.removed });
+    });
+
+    // Pin a hostname's addresses into the deny list. This is the deliberate
+    // counterpart to the crawler's no-DNS-on-enqueue rule: resolving every
+    // discovered name would put a DNS lookup on the path of every one of a
+    // million enqueues, so the lookup happens once, here, because a person
+    // asked for it.
+    app.post('/api/blacklist/ip/resolve', async (req, res) => {
+        const host = String(req.body?.host || '').trim();
+        if (!host) return res.status(400).json({ error: 'host required' });
+        const r = await ipblResolve(host, {
+            description: req.body?.description ?? null,
+            ipVersion: req.body?.ipVersion === 6 ? 6 : 4
+        });
+        if (!r.ok) {
+            return res.status(r.error === 'dns_failed' ? 502 : 400).json({
+                error: r.error, host, errors: r.errors || []
+            });
+        }
+        if (!r.added.length) {
+            return res.status(404).json({ error: 'no_addresses', host, addresses: r.addresses });
+        }
+        eventLog('blacklist.ip.resolve', `${host} -> ${r.added.join(', ')}`);
+        // The TTL caveat is the user's to know about: a pinned address is a
+        // snapshot, and a CDN behind round-robin DNS will move to addresses
+        // this rule does not name. Answering with the address list makes
+        // that visible instead of implying a permanent block.
+        res.json({ success: true, host, addresses: r.addresses, added: r.added, errors: r.errors });
+    });
+
+    // Toggle one rule without deleting it. Exists because the alternative
+    // to "temporarily off" is "delete and retype", which loses the
+    // description and the source.
+    app.patch('/api/blacklist/ip/:id', (req, res) => {
+        const id = parseInt(req.params.id, 10);
+        if (!Number.isInteger(id)) return res.status(400).json({ error: 'invalid id' });
+        const activated = req.body?.activated;
+        if (activated !== true && activated !== false) {
+            return res.status(400).json({ error: 'activated must be a boolean' });
+        }
+        const r = ipblSetActivated(id, activated);
+        if (!r.ok) return res.status(500).json({ error: r.error });
+        if (!r.changed) return res.status(404).json({ error: 'not_found' });
+        eventLog('blacklist.ip.toggle', `id ${id} ${activated ? 'enabled' : 'disabled'}`);
+        res.json({ success: true, id, activated });
     });
 
     // ---- Config ----

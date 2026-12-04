@@ -3,8 +3,12 @@
 // macOS prebuild that matches Electron's NODE_MODULE_VERSION, so a
 // .dmg built on macOS ships with a working ABI.
 //
-// Electron 32 ships with Node 22 + V8 12.8; its NODE_MODULE_VERSION is 128.
-// better-sqlite3 publishes a matching prebuilt at:
+// The better-sqlite3 version comes from what npm installed and the ABI is
+// read from the pinned Electron binary, so neither can drift away from
+// what the app will actually load. See native-binding-support.js for why
+// hardcoding either of them is how this shipped a segfaulting app once.
+//
+// better-sqlite3 publishes matching prebuilts at:
 //
 //   https://github.com/WiseLibs/better-sqlite3/releases/download/v<ver>/better-sqlite3-v<ver>-electron-v<ABI>-<plat>-<arch>.tar.gz
 //
@@ -26,43 +30,36 @@
 import { spawnSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import os from 'os';
-import { fileURLToPath } from 'url';
+import {
+    BINDING_DIR, META_PATH, NODE_PATH,
+    clearShadowingPrebuilds, downloadPrebuild, electronAbi, installBinding,
+    installedVersion, smokeTest, tempDir, untar,
+} from './native-binding-support.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ROOT = path.resolve(__dirname, '..');
-const RELEASE_DIR = path.join(ROOT, 'backend', 'node_modules', 'better-sqlite3', 'build', 'Release');
-const META_PATH = path.join(RELEASE_DIR, '.forge-meta');
-
-const VERSION = '11.10.0';
-const ABI = 128;            // Electron 32 — must match project electron version
 const PLATFORM = 'darwin';
 // Default to the host arch (most macs are arm64 since 2020); allow
 // override via env so CI runners can pin Intel builds.
 const ARCH = process.env.ARCH || (process.arch === 'arm64' ? 'arm64' : 'x64');
-const URL = `https://github.com/WiseLibs/better-sqlite3/releases/download/v${VERSION}/better-sqlite3-v${VERSION}-electron-v${ABI}-${PLATFORM}-${ARCH}.tar.gz`;
 
 function log(...args) { console.log('[build-mac-native]', ...args); }
 
-function curl(url, dest) {
-    const r = spawnSync('curl', ['-fSL', '-o', dest, url], { stdio: 'inherit' });
-    return r.status === 0;
-}
-
-function untar(src, destDir) {
-    fs.mkdirSync(destDir, { recursive: true });
-    const r = spawnSync('tar', ['-xzf', src, '-C', destDir], { stdio: 'inherit' });
-    return r.status === 0;
-}
-
 function main() {
-    log(`Target: better-sqlite3 v${VERSION} electron-v${ABI} ${PLATFORM}-${ARCH}`);
-    log(`Downloading ${URL}`);
+    const version = installedVersion();
+    const { electron, abi } = electronAbi();
+    const url = `https://github.com/WiseLibs/better-sqlite3/releases/download/v${version}/better-sqlite3-v${version}-electron-v${abi}-${PLATFORM}-${ARCH}.tar.gz`;
 
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'better-sqlite3-mac-'));
+    log(`Target: better-sqlite3 v${version} electron-v${abi} ${PLATFORM}-${ARCH} (Electron ${electron})`);
+
+    const shadowed = clearShadowingPrebuilds();
+    if (shadowed) {
+        log(`Removed ${shadowed} file(s) from prebuilds/ — better-sqlite3 >= 13 prefers `
+            + 'them over build/Release, and the ones npm ships target plain Node.');
+    }
+
+    log(`Downloading ${url}`);
+    const tmp = tempDir('mac');
     const tarPath = path.join(tmp, 'prebuild.tar.gz');
-    if (!curl(URL, tarPath)) {
+    if (!downloadPrebuild(url, tarPath)) {
         log('ERROR: prebuild download failed.');
         process.exit(1);
     }
@@ -79,13 +76,20 @@ function main() {
         process.exit(1);
     }
 
-    fs.mkdirSync(RELEASE_DIR, { recursive: true });
-    fs.copyFileSync(src, path.join(RELEASE_DIR, 'better_sqlite3.node'));
-    fs.writeFileSync(META_PATH, `${ARCH}--${ABI}`);
-    log(`Installed ${path.join(RELEASE_DIR, 'better_sqlite3.node')}`);
-    log(`Wrote ${META_PATH}: ${ARCH}--${ABI}`);
+    installBinding(src, { arch: ARCH, abi });
+    log(`Installed ${NODE_PATH}`);
+    log(`Wrote ${META_PATH}: ${ARCH}--${abi}`);
+
+    // Only the host's own binding can be exercised here; a Windows build
+    // produced on macOS has no way to be loaded by this machine.
+    if (ARCH === (process.arch === 'arm64' ? 'arm64' : 'x64')) {
+        smokeTest(log);
+    } else {
+        log(`Skipping the load test: ARCH=${ARCH} does not match this ${process.arch} host.`);
+    }
 
     spawnSync('rm', ['-rf', tmp]);
+    log(`better-sqlite3 under ${BINDING_DIR} now holds exactly one binding.`);
     log('Done.');
 }
 
